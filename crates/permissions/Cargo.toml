@@ -1,0 +1,23 @@
+[package]
+name = "noosync-permissions"
+description = "Noosync capability-based permissions and trusted-device registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noosync-core.workspace = true
+noosync-identity.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

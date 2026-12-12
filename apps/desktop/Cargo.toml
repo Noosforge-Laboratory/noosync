@@ -1,0 +1,21 @@
+[package]
+name = "noosync-desktop"
+description = "Noosync native desktop application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noosync-core.workspace = true
+noosync-ipc.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+eframe.workspace = true
+rfd.workspace = true

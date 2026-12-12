@@ -1,0 +1,23 @@
+[package]
+name = "noosync-identity"
+description = "Noosync device identity: keys, certificates and device IDs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noosync-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+blake3.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

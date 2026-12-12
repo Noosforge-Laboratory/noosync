@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/identity",
+    "crates/protocol",
+    "crates/permissions",
+    "crates/discovery",
+    "crates/network",
+    "crates/transfer",
+    "crates/ipc",
+    "crates/agent",
+    "apps/cli",
+    "apps/desktop",
+]
+default-members = [
+    "crates/core",
+    "crates/identity",
+    "crates/protocol",
+    "crates/permissions",
+    "crates/discovery",
+    "crates/network",
+    "crates/transfer",
+    "crates/ipc",
+    "crates/agent",
+    "apps/cli",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/noosync/noosync"
+authors = ["Noosync contributors"]
+
+[workspace.dependencies]
+# internal
+noosync-core = { path = "crates/core" }
+noosync-identity = { path = "crates/identity" }
+noosync-protocol = { path = "crates/protocol" }
+noosync-permissions = { path = "crates/permissions" }
+noosync-discovery = { path = "crates/discovery" }
+noosync-network = { path = "crates/network" }
+noosync-transfer = { path = "crates/transfer" }
+noosync-ipc = { path = "crates/ipc" }
+
+# external
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+directories = "6"
+rusqlite = { version = "0.44", features = ["bundled"] }
+blake3 = "1.8"
+getrandom = "0.3"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
+mdns-sd = "0.22"
+prost = "0.14"
+prost-build = "0.14"
+protox = "0.10"
+fs4 = { version = "1", default-features = false, features = ["sync"] }
+clap = { version = "4.6", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.dev.package."*"]
+opt-level = 2

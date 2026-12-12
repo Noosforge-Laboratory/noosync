@@ -1,0 +1,33 @@
+[package]
+name = "noosync-agent"
+description = "Noosync background agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noosync-core.workspace = true
+noosync-identity.workspace = true
+noosync-protocol.workspace = true
+noosync-permissions.workspace = true
+noosync-discovery.workspace = true
+noosync-network.workspace = true
+noosync-transfer.workspace = true
+noosync-ipc.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+quinn.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

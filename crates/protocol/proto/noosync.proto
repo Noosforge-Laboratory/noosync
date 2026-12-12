@@ -1,0 +1,137 @@
+// Noosync peer-to-peer protocol, version 1.
+//
+// Every QUIC bidirectional stream carries length-prefixed Envelopes
+// (u32 big-endian length, then the protobuf bytes). The first Envelope on a
+// stream determines the stream's purpose (see docs/protocol/PROTOCOL.md).
+// Field numbers are never reused; new fields must be optional to old peers.
+syntax = "proto3";
+
+package noosync.v1;
+
+message Envelope {
+  // Protocol version of the sender. Receivers reject unknown major versions.
+  uint32 version = 1;
+  oneof body {
+    PairRequest pair_request = 10;
+    PairDecision pair_decision = 11;
+    TransferOffer transfer_offer = 20;
+    TransferAnswer transfer_answer = 21;
+    FileHeader file_header = 22;
+    FileTrailer file_trailer = 23;
+    FileResult file_result = 24;
+    Ping ping = 30;
+    Pong pong = 31;
+    Error error = 40;
+  }
+}
+
+message DeviceInfo {
+  string name = 1;
+  string agent_version = 2;
+  // "linux", "windows", "macos", ...
+  string platform = 3;
+  // Bitmask of features this device implements (see permissions crate).
+  uint32 features = 4;
+}
+
+// Opens a pairing stream. Allowed from untrusted devices.
+message PairRequest {
+  DeviceInfo device = 1;
+}
+
+// Each side sends exactly one decision after its local user compared the
+// short authentication string. Trust is stored only when both accept.
+message PairDecision {
+  bool accepted = 1;
+  DeviceInfo device = 2;
+  string reason = 3;
+}
+
+enum EntryKind {
+  ENTRY_KIND_UNSPECIFIED = 0;
+  ENTRY_KIND_FILE = 1;
+  ENTRY_KIND_DIRECTORY = 2;
+}
+
+message ManifestEntry {
+  // Relative path using '/' separators. Validated by the receiver.
+  string path = 1;
+  EntryKind kind = 2;
+  uint64 size = 3;
+  int64 modified_unix = 4;
+}
+
+// Opens a transfer control stream. Re-sending an offer with the same
+// transfer_id after an interruption requests a resume.
+message TransferOffer {
+  string transfer_id = 1;
+  DeviceInfo sender = 2;
+  repeated ManifestEntry entries = 3;
+  uint64 total_bytes = 4;
+}
+
+message FileResume {
+  uint32 index = 1;
+  // Bytes the receiver already holds for this entry.
+  uint64 offset = 2;
+  // The entry was already received and verified.
+  bool complete = 3;
+}
+
+message TransferAnswer {
+  string transfer_id = 1;
+  bool accepted = 2;
+  ErrorCode code = 3;
+  string reason = 4;
+  repeated FileResume resume = 5;
+}
+
+// Opens a data stream for one file. Followed by (size - offset) raw bytes,
+// then a FileTrailer envelope. The receiver answers with a FileResult.
+message FileHeader {
+  string transfer_id = 1;
+  uint32 index = 2;
+  uint64 offset = 3;
+}
+
+message FileTrailer {
+  // BLAKE3 hash of the *entire* file (bytes 0..size).
+  bytes blake3 = 1;
+}
+
+message FileResult {
+  uint32 index = 1;
+  bool ok = 2;
+  ErrorCode code = 3;
+  string message = 4;
+}
+
+message Ping {
+  uint64 nonce = 1;
+}
+
+message Pong {
+  uint64 nonce = 1;
+  DeviceInfo device = 2;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_UNAUTHORIZED = 1;
+  ERROR_CODE_BAD_REQUEST = 2;
+  ERROR_CODE_UNSUPPORTED_VERSION = 3;
+  ERROR_CODE_RATE_LIMITED = 4;
+  ERROR_CODE_INTEGRITY = 5;
+  ERROR_CODE_IO = 6;
+  ERROR_CODE_DECLINED = 7;
+  ERROR_CODE_UNKNOWN_TRANSFER = 8;
+  ERROR_CODE_INSUFFICIENT_SPACE = 9;
+  ERROR_CODE_TIMEOUT = 10;
+  ERROR_CODE_BUSY = 11;
+  ERROR_CODE_INTERNAL = 12;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string message = 2;
+}

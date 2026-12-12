@@ -1,0 +1,155 @@
+//! Agent configuration stored as TOML.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{CoreError, Paths};
+
+/// Default UDP port for the QUIC endpoint.
+pub const DEFAULT_PORT: u16 = 47820;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Human-friendly name advertised to other devices.
+    pub device_name: String,
+    /// UDP port for QUIC. `0` picks an ephemeral port.
+    pub listen_port: u16,
+    /// Advertise and browse via mDNS.
+    pub discovery_enabled: bool,
+    /// Where received files are stored. `None` uses the platform default.
+    pub download_dir: Option<PathBuf>,
+    pub transfer: TransferConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransferConfig {
+    /// Bytes read/written per I/O operation.
+    pub chunk_size: usize,
+    /// Outgoing bandwidth cap in bytes per second; `0` = unlimited.
+    pub max_bytes_per_sec: u64,
+    /// Files sent concurrently within one transfer.
+    pub parallel_files: usize,
+    /// Automatic reconnect attempts after a network failure.
+    pub max_retries: u32,
+    /// Seconds to wait for the receiving user to accept an offer.
+    pub consent_timeout_secs: u64,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size: 256 * 1024,
+            max_bytes_per_sec: 0,
+            parallel_files: 4,
+            max_retries: 8,
+            consent_timeout_secs: 300,
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            device_name: crate::util::hostname(),
+            listen_port: DEFAULT_PORT,
+            discovery_enabled: true,
+            download_dir: None,
+            transfer: TransferConfig::default(),
+        }
+    }
+}
+
+impl TransferConfig {
+    /// Clamp values to safe ranges.
+    pub fn sanitized(mut self) -> Self {
+        self.chunk_size = self.chunk_size.clamp(16 * 1024, 8 * 1024 * 1024);
+        self.parallel_files = self.parallel_files.clamp(1, 16);
+        self.max_retries = self.max_retries.min(100);
+        self.consent_timeout_secs = self.consent_timeout_secs.clamp(5, 3600);
+        self
+    }
+}
+
+impl Config {
+    /// Load `config.toml`, creating it with defaults when missing.
+    pub fn load_or_create(paths: &Paths) -> Result<Self, CoreError> {
+        let path = paths.config_file();
+        if path.exists() {
+            Self::load(&path)
+        } else {
+            let cfg = Self::default();
+            cfg.save(&path)?;
+            Ok(cfg)
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let text = std::fs::read_to_string(path).map_err(|e| CoreError::io(path, e))?;
+        let mut cfg: Self = toml::from_str(&text).map_err(|e| CoreError::Config {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+        cfg.transfer = cfg.transfer.sanitized();
+        if cfg.device_name.trim().is_empty() {
+            cfg.device_name = crate::util::hostname();
+        }
+        Ok(cfg)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), CoreError> {
+        let text = toml::to_string_pretty(self).map_err(|e| CoreError::Config {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+        if let Some(parent) = path.parent() {
+            crate::util::create_private_dir(parent)?;
+        }
+        crate::util::write_private_file(path, text.as_bytes())
+    }
+
+    /// Effective download directory.
+    pub fn download_dir(&self, paths: &Paths) -> PathBuf {
+        self.download_dir
+            .clone()
+            .unwrap_or_else(|| paths.default_download_dir.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_then_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().to_path_buf());
+        let mut cfg = Config::load_or_create(&paths).unwrap();
+        cfg.device_name = "alpha".into();
+        cfg.transfer.chunk_size = 1; // will be clamped on load
+        cfg.save(&paths.config_file()).unwrap();
+        let again = Config::load_or_create(&paths).unwrap();
+        assert_eq!(again.device_name, "alpha");
+        assert_eq!(again.transfer.chunk_size, 16 * 1024);
+    }
+
+    #[test]
+    fn partial_file_uses_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(&p, "listen_port = 9\n").unwrap();
+        let cfg = Config::load(&p).unwrap();
+        assert_eq!(cfg.listen_port, 9);
+        assert_eq!(cfg.transfer, TransferConfig::default());
+    }
+
+    #[test]
+    fn invalid_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(&p, "listen_port = \"nope\"\n").unwrap();
+        assert!(matches!(Config::load(&p), Err(CoreError::Config { .. })));
+    }
+}
