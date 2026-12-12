@@ -405,6 +405,37 @@ enum Work {
     ClipboardDetached,
 }
 
+/// Read a clipboard pipe to EOF. Mutter hands out a non-blocking pipe, so
+/// "would block" means "not written yet": wait briefly and retry until
+/// `limit` passes.
+fn read_pipe(mut f: std::fs::File, limit: Duration) -> std::io::Result<Vec<u8>> {
+    let deadline = std::time::Instant::now() + limit;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match f.read(&mut chunk) {
+            Ok(0) => return Ok(buf),
+            Ok(n) => {
+                if buf.len() + n > MAX_CLIPBOARD {
+                    return Err(std::io::Error::other("clipboard text too large"));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "clipboard owner did not answer",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn read_token(path: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
@@ -589,19 +620,27 @@ async fn run_session(
             },
             ch = async { owner.as_mut()?.next().await }, if owner.is_some() => {
                 let Some((_, info)) = ch else { owner = None; continue };
+                tracing::debug!(own = ?info.session_is_owner(), "clipboard owner changed");
                 if info.session_is_owner() == Some(true) {
                     continue;
                 }
-                let (Some(cb), Some(c)) = (cb.as_ref(), clip.as_ref()) else { continue };
-                if let Ok(fd) = cb.selection_read(&session, TEXT_MIME).await {
+                let (Some(cb), Some(c)) = (cb.as_ref(), clip.as_ref()) else {
+                    tracing::debug!(cb = cb.is_some(), clip = clip.is_some(), "clipboard change ignored: not attached");
+                    continue;
+                };
+                let fd = cb.selection_read(&session, TEXT_MIME).await;
+                if let Err(e) = &fd {
+                    tracing::debug!("clipboard read failed: {e}");
+                }
+                if let Ok(fd) = fd {
                     let read = tokio::task::spawn_blocking(move || {
-                        let mut buf = Vec::new();
-                        std::fs::File::from(std::os::fd::OwnedFd::from(fd))
-                            .take(MAX_CLIPBOARD as u64)
-                            .read_to_end(&mut buf)
-                            .map(|_| buf)
+                        read_pipe(std::fs::File::from(std::os::fd::OwnedFd::from(fd)), Duration::from_secs(3))
                     });
-                    if let Ok(Ok(Ok(buf))) = tokio::time::timeout(Duration::from_secs(3), read).await
+                    let got = tokio::time::timeout(Duration::from_secs(4), read).await;
+                    if !matches!(got, Ok(Ok(Ok(_)))) {
+                        tracing::debug!("clipboard read failed: {got:?}");
+                    }
+                    if let Ok(Ok(Ok(buf))) = got
                         && let Ok(text) = String::from_utf8(buf) {
                             let _ = c.try_send(ClipboardEvent::Changed(text));
                         }

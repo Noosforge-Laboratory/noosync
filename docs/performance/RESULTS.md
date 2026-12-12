@@ -106,6 +106,10 @@ Commands were driven over SSH; the Windows agent ran in the logged-on session.
 | Same, 60 fps / 20 Mbit/s cap, 25 s | 30.0 fps received (GDI capture is the limit), capture→decoded→ack p50 11.7 / p95 12.3 ms; Windows agent 51.7 % of one core (6.5 % of the machine), working set 63 MiB |
 | KVM: Windows controls Ubuntu (laptop placed left of the PC); mouse driven by a script in the Windows session | Windows switched to `controlling`, Ubuntu had an active input session and a Mutter RemoteDesktop session (restore token reused, no dialog); pushing back across returned control (`armed`). Input RTT p50 3.0 / p95 5.3 ms (22 samples). Whether the laptop pointer moved on screen was **not observed** (nobody at the laptop). |
 
+| KVM edge zones: laptop on the lower half (50–100 %) of the PC's left edge | pushing left at y=200 stayed on Windows; at y=800 Windows switched to `controlling` (cursor parked at 960,540); pushing back returned (`armed`). The PC's agent reported the laptop's two 1920×1080 monitors. |
+| Clipboard Windows → Ubuntu (permission granted while the link was up) | text with Vietnamese diacritics arrived in the GNOME clipboard (`wl-paste`) within 5 s |
+| Clipboard Ubuntu → Windows | first failed: GNOME's clipboard pipe is non-blocking and the read gave up on `EAGAIN`; after the fix the text (incl. `đã nhận ✓`) arrived in the Windows clipboard (`Get-Clipboard`) |
+
 Notes:
 * BBR is now the default congestion controller (`NOOSYNC_CONGESTION=cubic|newreno` overrides).
 * The fps of the view test is limited by the 30 fps GDI capture; the low bitrate reflects a mostly static desktop, not a typical workload.
@@ -114,5 +118,5 @@ Notes:
 ## Not yet measured
 * Ethernet throughput; resume across a real link drop between the two machines.
 * Sleep/wake fault injection.
-* KVM keyboard and clipboard between the two machines; input latency at the injector.
+* KVM keyboard between the two machines; input latency at the injector.
 * Comparison with RustDesk on the same machines.

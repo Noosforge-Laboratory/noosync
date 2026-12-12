@@ -112,6 +112,9 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             if !caps.contains(Capability::Input) {
                 inner.kvm.drop_controller(id);
             }
+            if caps.contains(Capability::Clipboard) {
+                crate::kvm::clipboard_granted(inner, id);
+            }
             inner.remote.permissions_changed(
                 id,
                 caps.contains(Capability::Screen),

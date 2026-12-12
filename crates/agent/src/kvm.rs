@@ -412,6 +412,30 @@ fn ensure_clipboard(inner: &Arc<Inner>) {
     });
 }
 
+/// `CLIPBOARD` was just granted to `peer`: if an input link with it is
+/// already up (either direction), start clipboard sync now instead of at the
+/// next link.
+pub(crate) fn clipboard_granted(inner: &Arc<Inner>, peer: DeviceId) {
+    let controlled = inner
+        .kvm
+        .controllers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&peer);
+    let controlling = matches!(
+        inner
+            .kvm
+            .problems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer),
+        Some(None)
+    );
+    if controlled || controlling {
+        ensure_clipboard(inner);
+    }
+}
+
 fn clipboard_allowed(inner: &Inner, peer: DeviceId) -> bool {
     inner.cfg().kvm.clipboard
         && matches!(
