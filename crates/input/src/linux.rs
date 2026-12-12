@@ -1,0 +1,713 @@
+//! Linux backend for GNOME (and other desktops with the same portals):
+//!
+//! * displays: `org.gnome.Mutter.DisplayConfig.GetCurrentState` (logical
+//!   layout, the coordinate space of the InputCapture zones);
+//! * capture: InputCapture portal + libei receiver (`reis`);
+//! * injection and clipboard: one RemoteDesktop portal session shared by
+//!   both (a single permission dialog), with a restore token so the user
+//!   approves once.
+//!
+//! Every facility runs on its own thread with a single-threaded runtime
+//! (portal and libei objects are not `Send`).
+//!
+//! Phase 0 lessons applied: the EI seat is bound as soon as it is announced;
+//! every clipboard transfer request is answered; clipboard text is
+//! requested as `text/plain;charset=utf-8` regardless of the advertised list.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ashpd::desktop::PersistMode;
+use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
+use ashpd::desktop::input_capture::{
+    ActivatedBarrier, Barrier, BarrierID, BarrierPosition, Capabilities, CreateSessionOptions,
+    InputCapture, ReleaseOptions,
+};
+use ashpd::desktop::remote_desktop::{
+    Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions,
+};
+use futures_util::StreamExt;
+use reis::ei;
+use reis::event::{DeviceCapability, EiEvent};
+use tokio::sync::mpsc;
+use zbus::zvariant::OwnedValue;
+
+use crate::backend::*;
+use crate::event::InputEvent;
+use crate::keymap;
+use crate::layout::{Desktop, Edge, Rect};
+
+const TEXT_MIME: &str = "text/plain;charset=utf-8";
+const MAX_CLIPBOARD: usize = 16 * 1024 * 1024;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+pub struct LinuxPlatform {
+    state_dir: PathBuf,
+    session: Mutex<Option<mpsc::Sender<ActorMsg>>>,
+}
+
+impl LinuxPlatform {
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self {
+            state_dir,
+            session: Mutex::new(None),
+        }
+    }
+
+    fn token_file(&self) -> PathBuf {
+        self.state_dir.join("remote-desktop.token")
+    }
+
+    /// The shared RemoteDesktop session actor, started on first use.
+    fn actor(&self) -> Result<mpsc::Sender<ActorMsg>, InputError> {
+        let mut g = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = g.as_ref().filter(|t| !t.is_closed()) {
+            return Ok(tx.clone());
+        }
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let token_file = self.token_file();
+        run_thread("noosync-remote-desktop", move || {
+            session_actor(rx, token_file)
+        })?;
+        *g = Some(tx.clone());
+        Ok(tx)
+    }
+}
+
+fn run_thread<F, Fut>(name: &str, f: F) -> Result<(), InputError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(f()),
+                Err(e) => tracing::error!("input runtime: {e}"),
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| InputError::Backend(e.to_string()))
+}
+
+impl Platform for LinuxPlatform {
+    fn name(&self) -> &'static str {
+        "linux-portal"
+    }
+
+    fn displays(&self) -> Result<Desktop, InputError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_thread("noosync-displays", move || async move {
+            let _ = tx.send(mutter_displays().await.map_err(|e| e.to_string()));
+        })?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| InputError::Backend("display query timed out".into()))?
+            .map_err(|e| InputError::Unsupported(format!("monitor layout unavailable ({e})")))
+    }
+
+    fn start_capture(&self) -> Result<CaptureHandle, InputError> {
+        let (cmd, crx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (etx, events) = mpsc::channel(CHANNEL_CAPACITY);
+        run_thread("noosync-capture", move || async move {
+            let fail = etx.clone();
+            if let Err(e) = capture_main(crx, etx).await {
+                tracing::warn!("input capture: {e}");
+                let _ = fail.send(CaptureEvent::Failed(e.to_string())).await;
+            }
+        })?;
+        Ok(CaptureHandle { cmd, events })
+    }
+
+    fn start_inject(&self) -> Result<InjectHandle, InputError> {
+        let (cmd, crx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (etx, events) = mpsc::channel(CHANNEL_CAPACITY);
+        self.actor()?
+            .try_send(ActorMsg::AttachInject(crx, etx))
+            .map_err(|_| InputError::Stopped)?;
+        Ok(InjectHandle { cmd, events })
+    }
+
+    fn start_clipboard(&self) -> Result<ClipboardHandle, InputError> {
+        let (cmd, crx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (etx, events) = mpsc::channel(CHANNEL_CAPACITY);
+        self.actor()?
+            .try_send(ActorMsg::AttachClipboard(crx, etx))
+            .map_err(|_| InputError::Stopped)?;
+        Ok(ClipboardHandle { cmd, events })
+    }
+}
+
+// ================================================================ displays
+
+type MonitorSpec = (String, String, String, String);
+type Mode = (
+    String,
+    i32,
+    i32,
+    f64,
+    f64,
+    Vec<f64>,
+    HashMap<String, OwnedValue>,
+);
+type Monitor = (MonitorSpec, Vec<Mode>, HashMap<String, OwnedValue>);
+type Logical = (
+    i32,
+    i32,
+    f64,
+    u32,
+    bool,
+    Vec<MonitorSpec>,
+    HashMap<String, OwnedValue>,
+);
+
+async fn mutter_displays() -> Result<Desktop, BoxError> {
+    let conn = zbus::Connection::session().await?;
+    let reply = conn
+        .call_method(
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "/org/gnome/Mutter/DisplayConfig",
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "GetCurrentState",
+            &(),
+        )
+        .await?;
+    let (_serial, monitors, logical, props): (
+        u32,
+        Vec<Monitor>,
+        Vec<Logical>,
+        HashMap<String, OwnedValue>,
+    ) = reply.body().deserialize()?;
+    // 1 = logical pixels (sizes are mode size / scale), 2 = physical.
+    let logical_layout = props
+        .get("layout-mode")
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(1)
+        == 1;
+    let mut rects = Vec::new();
+    for (x, y, scale, transform, _primary, specs, _) in &logical {
+        let Some(spec) = specs.first() else { continue };
+        let Some((_, modes, _)) = monitors.iter().find(|m| m.0 == *spec) else {
+            continue;
+        };
+        let Some(mode) = modes.iter().find(|m| {
+            m.6.get("is-current")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false)
+        }) else {
+            continue;
+        };
+        let (mut w, mut h) = (mode.1, mode.2);
+        if transform % 2 == 1 {
+            std::mem::swap(&mut w, &mut h); // rotated 90/270
+        }
+        if logical_layout && *scale > 0.0 {
+            w = (f64::from(w) / scale).round() as i32;
+            h = (f64::from(h) / scale).round() as i32;
+        }
+        rects.push(Rect::new(*x, *y, w, h));
+    }
+    if rects.is_empty() {
+        return Err("no active monitors".into());
+    }
+    Ok(Desktop::new(rects))
+}
+
+// ================================================================= capture
+
+async fn capture_main(
+    mut cmds: mpsc::Receiver<CaptureCmd>,
+    events: mpsc::Sender<CaptureEvent>,
+) -> Result<(), BoxError> {
+    let ic = InputCapture::new().await?;
+    let _ = events.send(CaptureEvent::PermissionPending).await;
+    let (session, caps) = ic
+        .create_session(
+            None,
+            CreateSessionOptions::default()
+                .set_capabilities(Capabilities::KEYBOARD | Capabilities::POINTER),
+        )
+        .await?;
+    if !caps.contains(Capabilities::POINTER) {
+        return Err("pointer capture was not granted".into());
+    }
+    let fd = ic.connect_to_eis(&session, Default::default()).await?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(true)?;
+    let context = ei::Context::new(stream)?;
+    context.flush()?;
+    let (_conn, mut ei_events) = context
+        .handshake_tokio("noosync", ei::handshake::ContextType::Receiver)
+        .await?;
+    let mut activated = Box::pin(ic.receive_activated().await?);
+    let mut deactivated = Box::pin(ic.receive_deactivated().await?);
+
+    let mut barriers: HashMap<u32, Edge> = HashMap::new();
+    let mut zones_desktop = Desktop::default();
+    let mut activation: Option<u32> = None;
+    let mut wheel = (0i32, 0i32);
+
+    loop {
+        tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                None => break,
+                Some(CaptureCmd::Arm { desktop: _, edges }) => {
+                    let zones = ic.zones(&session, Default::default()).await?.response()?;
+                    zones_desktop = Desktop::new(
+                        zones
+                            .regions()
+                            .iter()
+                            .map(|r| Rect::new(r.x_offset(), r.y_offset(), r.width() as i32, r.height() as i32))
+                            .collect(),
+                    );
+                    barriers.clear();
+                    let mut list = Vec::new();
+                    for edge in edges {
+                        for b in zones_desktop.barriers(edge) {
+                            let id = u32::try_from(list.len() + 1).unwrap_or(u32::MAX);
+                            if let Some(bid) = BarrierID::new(id) {
+                                barriers.insert(id, edge);
+                                list.push(Barrier::new(bid, BarrierPosition::new(b.x1, b.y1, b.x2, b.y2)));
+                            }
+                        }
+                    }
+                    let resp = ic
+                        .set_pointer_barriers(&session, &list, zones.zone_set(), Default::default())
+                        .await?
+                        .response()?;
+                    for f in resp.failed_barriers() {
+                        tracing::warn!(barrier = f.get(), "barrier rejected by the compositor");
+                        barriers.remove(&f.get());
+                    }
+                    if barriers.is_empty() {
+                        return Err("the compositor rejected every edge barrier".into());
+                    }
+                    ic.enable(&session, Default::default()).await?;
+                    let _ = events.send(CaptureEvent::Armed).await;
+                }
+                Some(CaptureCmd::Release { x, y }) => {
+                    ic.release(
+                        &session,
+                        ReleaseOptions::default()
+                            .set_activation_id(activation.take())
+                            .set_cursor_position((f64::from(x), f64::from(y))),
+                    )
+                    .await?;
+                }
+                Some(CaptureCmd::Disarm) => {
+                    ic.disable(&session, Default::default()).await?;
+                }
+            },
+            act = activated.next() => {
+                let Some(act) = act else { break };
+                activation = act.activation_id();
+                wheel = (0, 0);
+                let (x, y) = act.cursor_position().unwrap_or((0.0, 0.0));
+                let edge = match act.barrier_id() {
+                    Some(ActivatedBarrier::Barrier(id)) => barriers.get(&id.get()).copied(),
+                    _ => None,
+                }
+                .or_else(|| {
+                    // Unknown barrier: decide by position.
+                    [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
+                        .into_iter()
+                        .filter(|e| barriers.values().any(|b| b == e))
+                        .find(|e| zones_desktop.at_edge(*e, x, y))
+                });
+                match edge {
+                    Some(edge) => {
+                        let _ = events.send(CaptureEvent::Activated { edge, x, y }).await;
+                    }
+                    None => {
+                        ic.release(&session, ReleaseOptions::default().set_activation_id(activation.take()))
+                            .await?;
+                    }
+                }
+            }
+            d = deactivated.next() => {
+                if d.is_none() { break }
+                activation = None;
+                let _ = events.send(CaptureEvent::Deactivated).await;
+            }
+            ev = ei_events.next() => {
+                let Some(ev) = ev else { return Err("libei connection ended".into()) };
+                let ev = match ev? {
+                    EiEvent::SeatAdded(seat) => {
+                        seat.seat.bind_capabilities(
+                            DeviceCapability::Pointer
+                                | DeviceCapability::PointerAbsolute
+                                | DeviceCapability::Keyboard
+                                | DeviceCapability::Scroll
+                                | DeviceCapability::Button,
+                        );
+                        context.flush()?;
+                        None
+                    }
+                    EiEvent::Disconnected(_) => return Err("libei disconnected".into()),
+                    EiEvent::PointerMotion(m) => Some(InputEvent::Motion { dx: m.dx, dy: m.dy, x: 0.0, y: 0.0 }),
+                    EiEvent::Button(b) => Some(InputEvent::Button {
+                        code: b.button,
+                        pressed: b.state == ei::button::ButtonState::Press,
+                    }),
+                    EiEvent::ScrollDelta(s) => Some(InputEvent::Scroll { dx: s.dx, dy: s.dy, discrete_x: 0, discrete_y: 0 }),
+                    EiEvent::ScrollDiscrete(s) => {
+                        // 120 = one wheel detent.
+                        wheel.0 += s.discrete_dx;
+                        wheel.1 += s.discrete_dy;
+                        let (cx, cy) = (wheel.0 / 120, wheel.1 / 120);
+                        wheel.0 -= cx * 120;
+                        wheel.1 -= cy * 120;
+                        (cx != 0 || cy != 0).then_some(InputEvent::Scroll {
+                            dx: 0.0,
+                            dy: 0.0,
+                            discrete_x: cx,
+                            discrete_y: cy,
+                        })
+                    }
+                    EiEvent::KeyboardKey(k) => keymap::hid_from_evdev(k.key).map(|usage| InputEvent::Key {
+                        usage,
+                        pressed: k.state == ei::keyboard::KeyState::Press,
+                    }),
+                    _ => None,
+                };
+                if let (Some(ev), Some(_)) = (ev, activation) {
+                    if events.try_send(CaptureEvent::Input(ev)).is_err() {
+                        tracing::debug!("capture consumer is slow; event dropped");
+                    }
+                }
+            }
+        }
+    }
+    // Closing the session returns input to the local desktop.
+    let _ = session.close().await;
+    Ok(())
+}
+
+// =================================================== remote desktop session
+
+enum ActorMsg {
+    AttachInject(mpsc::Receiver<InjectCmd>, mpsc::Sender<InjectEvent>),
+    AttachClipboard(mpsc::Receiver<ClipboardCmd>, mpsc::Sender<ClipboardEvent>),
+}
+
+enum Work {
+    Inject(Vec<InputEvent>),
+    SetText(String),
+    InjectDetached,
+    ClipboardDetached,
+}
+
+fn read_token(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() < 512)
+}
+
+fn write_token(path: &std::path::Path, token: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let r = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(token.as_bytes()));
+    if let Err(e) = r {
+        tracing::warn!("could not store the remote desktop restore token: {e}");
+    }
+}
+
+async fn session_actor(mut inbox: mpsc::Receiver<ActorMsg>, token_file: PathBuf) {
+    let (work_tx, mut work) = mpsc::channel::<Work>(CHANNEL_CAPACITY);
+    let mut inject: Option<mpsc::Sender<InjectEvent>> = None;
+    let mut clip: Option<mpsc::Sender<ClipboardEvent>> = None;
+
+    // Wait for the first attachment before asking the user anything.
+    let attach = |msg: ActorMsg,
+                  inject: &mut Option<mpsc::Sender<InjectEvent>>,
+                  clip: &mut Option<mpsc::Sender<ClipboardEvent>>| {
+        let tx = work_tx.clone();
+        match msg {
+            ActorMsg::AttachInject(mut rx, ev) => {
+                *inject = Some(ev);
+                tokio::task::spawn_local(async move {
+                    while let Some(InjectCmd::Events(e)) = rx.recv().await {
+                        if tx.send(Work::Inject(e)).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx.send(Work::InjectDetached).await;
+                });
+            }
+            ActorMsg::AttachClipboard(mut rx, ev) => {
+                *clip = Some(ev);
+                tokio::task::spawn_local(async move {
+                    while let Some(ClipboardCmd::SetText(t)) = rx.recv().await {
+                        if tx.send(Work::SetText(t)).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx.send(Work::ClipboardDetached).await;
+                });
+            }
+        }
+    };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let Some(first) = inbox.recv().await else {
+                return;
+            };
+            attach(first, &mut inject, &mut clip);
+            let result = run_session(
+                &mut inbox,
+                &mut work,
+                &mut inject,
+                &mut clip,
+                &token_file,
+                &attach,
+            )
+            .await;
+            if let Err(e) = result {
+                tracing::warn!("remote desktop session: {e}");
+                let msg = e.to_string();
+                if let Some(i) = &inject {
+                    let _ = i.send(InjectEvent::Failed(msg.clone())).await;
+                }
+                if let Some(c) = &clip {
+                    let _ = c.send(ClipboardEvent::Failed(msg)).await;
+                }
+            }
+        })
+        .await;
+}
+
+type Attach<'a> = dyn Fn(ActorMsg, &mut Option<mpsc::Sender<InjectEvent>>, &mut Option<mpsc::Sender<ClipboardEvent>>)
+    + 'a;
+
+async fn run_session(
+    inbox: &mut mpsc::Receiver<ActorMsg>,
+    work: &mut mpsc::Receiver<Work>,
+    inject: &mut Option<mpsc::Sender<InjectEvent>>,
+    clip: &mut Option<mpsc::Sender<ClipboardEvent>>,
+    token_file: &std::path::Path,
+    attach: &Attach<'_>,
+) -> Result<(), BoxError> {
+    let rd = RemoteDesktop::new().await?;
+    let cb = Clipboard::new().await.ok();
+    let session = rd.create_session(Default::default()).await?;
+    let token = read_token(token_file);
+    rd.select_devices(
+        &session,
+        SelectDevicesOptions::default()
+            .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+            .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            .set_restore_token(token.as_deref()),
+    )
+    .await?;
+    if let Some(cb) = &cb {
+        cb.request(&session, Default::default()).await?;
+    }
+    if token.is_none() {
+        if let Some(i) = inject.as_ref() {
+            let _ = i.send(InjectEvent::PermissionPending).await;
+        }
+        if let Some(c) = clip.as_ref() {
+            let _ = c.send(ClipboardEvent::PermissionPending).await;
+        }
+    }
+    let started = rd
+        .start(&session, None, Default::default())
+        .await?
+        .response()?;
+    if let Some(t) = started.restore_token() {
+        write_token(token_file, t);
+    }
+    let clipboard_ok = cb.is_some() && started.is_clipboard_enabled();
+    let ready = |inject: &Option<mpsc::Sender<InjectEvent>>,
+                 clip: &Option<mpsc::Sender<ClipboardEvent>>| {
+        if let Some(i) = inject {
+            let _ = i.try_send(InjectEvent::Ready { absolute: false });
+        }
+        if let Some(c) = clip {
+            let _ = c.try_send(if clipboard_ok {
+                ClipboardEvent::Ready
+            } else {
+                ClipboardEvent::Failed("clipboard access was not granted".into())
+            });
+        }
+    };
+    ready(inject, clip);
+
+    let mut owner = match &cb {
+        Some(cb) if clipboard_ok => Some(Box::pin(
+            cb.receive_selection_owner_changed::<RemoteDesktop>()
+                .await?,
+        )),
+        _ => None,
+    };
+    let mut transfers = match &cb {
+        Some(cb) if clipboard_ok => Some(Box::pin(
+            cb.receive_selection_transfer::<RemoteDesktop>().await?,
+        )),
+        _ => None,
+    };
+    let mut closed = Box::pin(session.receive_closed().await?);
+    let current_text: Arc<Mutex<String>> = Arc::default();
+
+    loop {
+        tokio::select! {
+            msg = inbox.recv() => {
+                let Some(msg) = msg else { break };
+                attach(msg, inject, clip);
+                ready(inject, clip);
+            }
+            w = work.recv() => match w {
+                None => break,
+                Some(Work::Inject(evs)) => inject_events(&rd, &session, &evs).await?,
+                Some(Work::SetText(text)) => {
+                    if let Some(cb) = cb.as_ref().filter(|_| clipboard_ok) {
+                        *current_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
+                        cb.set_selection(
+                            &session,
+                            SetSelectionOptions::default().set_mime_types(&[TEXT_MIME, "text/plain", "UTF8_STRING"]),
+                        )
+                        .await?;
+                    }
+                }
+                Some(Work::InjectDetached) => *inject = None,
+                Some(Work::ClipboardDetached) => *clip = None,
+            },
+            ch = async { owner.as_mut()?.next().await }, if owner.is_some() => {
+                let Some((_, info)) = ch else { owner = None; continue };
+                if info.session_is_owner() == Some(true) {
+                    continue;
+                }
+                let (Some(cb), Some(c)) = (cb.as_ref(), clip.as_ref()) else { continue };
+                if let Ok(fd) = cb.selection_read(&session, TEXT_MIME).await {
+                    let read = tokio::task::spawn_blocking(move || {
+                        let mut buf = Vec::new();
+                        std::fs::File::from(std::os::fd::OwnedFd::from(fd))
+                            .take(MAX_CLIPBOARD as u64)
+                            .read_to_end(&mut buf)
+                            .map(|_| buf)
+                    });
+                    if let Ok(Ok(Ok(buf))) = tokio::time::timeout(Duration::from_secs(3), read).await {
+                        if let Ok(text) = String::from_utf8(buf) {
+                            let _ = c.try_send(ClipboardEvent::Changed(text));
+                        }
+                    }
+                }
+            }
+            t = async { transfers.as_mut()?.next().await }, if transfers.is_some() => {
+                let Some((_, _mime, serial)) = t else { transfers = None; continue };
+                let Some(cb) = cb.as_ref() else { continue };
+                let data = current_text.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let ok = match cb.selection_write(&session, serial).await {
+                    Ok(fd) => tokio::task::spawn_blocking(move || {
+                        std::fs::File::from(std::os::fd::OwnedFd::from(fd)).write_all(data.as_bytes())
+                    })
+                    .await
+                    .is_ok_and(|r| r.is_ok()),
+                    Err(_) => false,
+                };
+                let _ = cb.selection_write_done(&session, serial, ok).await;
+            }
+            _ = closed.next() => return Err("the remote desktop session was closed by the system".into()),
+        }
+        if inject.is_none() && clip.is_none() {
+            break;
+        }
+    }
+    let _ = session.close().await;
+    Ok(())
+}
+
+async fn inject_events(
+    rd: &RemoteDesktop,
+    session: &ashpd::desktop::Session<RemoteDesktop>,
+    evs: &[InputEvent],
+) -> Result<(), BoxError> {
+    let mut i = 0;
+    while i < evs.len() {
+        match evs[i] {
+            InputEvent::Motion { .. } => {
+                // Coalesce consecutive motion into one call.
+                let (mut dx, mut dy) = (0.0f64, 0.0f64);
+                while let Some(InputEvent::Motion { dx: x, dy: y, .. }) = evs.get(i) {
+                    dx += f64::from(*x);
+                    dy += f64::from(*y);
+                    i += 1;
+                }
+                rd.notify_pointer_motion(session, dx, dy, Default::default())
+                    .await?;
+                continue;
+            }
+            InputEvent::Button { code, pressed } => {
+                let state = if pressed {
+                    KeyState::Pressed
+                } else {
+                    KeyState::Released
+                };
+                rd.notify_pointer_button(session, code as i32, state, Default::default())
+                    .await?;
+            }
+            InputEvent::Scroll {
+                dx,
+                dy,
+                discrete_x,
+                discrete_y,
+            } => {
+                if discrete_y != 0 {
+                    rd.notify_pointer_axis_discrete(
+                        session,
+                        Axis::Vertical,
+                        discrete_y,
+                        Default::default(),
+                    )
+                    .await?;
+                }
+                if discrete_x != 0 {
+                    rd.notify_pointer_axis_discrete(
+                        session,
+                        Axis::Horizontal,
+                        discrete_x,
+                        Default::default(),
+                    )
+                    .await?;
+                }
+                if discrete_x == 0 && discrete_y == 0 && (dx != 0.0 || dy != 0.0) {
+                    rd.notify_pointer_axis(
+                        session,
+                        f64::from(dx),
+                        f64::from(dy),
+                        Default::default(),
+                    )
+                    .await?;
+                }
+            }
+            InputEvent::Key { usage, pressed } => {
+                if let Some(code) = keymap::evdev_from_hid(usage) {
+                    let state = if pressed {
+                        KeyState::Pressed
+                    } else {
+                        KeyState::Released
+                    };
+                    rd.notify_keyboard_keycode(session, code as i32, state, Default::default())
+                        .await?;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}

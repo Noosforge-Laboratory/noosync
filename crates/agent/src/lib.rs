@@ -123,6 +123,10 @@ impl Agent {
         let endpoint = Endpoint::bind(&identity, config.listen_port, &opts.transport)?;
         let (events, _) = broadcast::channel(1024);
         let max_active = config.transfer.max_active_transfers;
+        let input_platform: Arc<dyn noosync_input::Platform> = match opts.input.clone() {
+            Some(p) => p.0,
+            None => Arc::from(noosync_input::platform(&paths.data_dir)),
+        };
         let inner = Arc::new(Inner {
             paths,
             config: RwLock::new(config),
@@ -135,11 +139,7 @@ impl Agent {
             connections: Mutex::default(),
             pairing: pairing::PairingState::default(),
             transfer_state: transfers::TransferState::new(max_active),
-            kvm: kvm::KvmState::new(
-                opts.input
-                    .clone()
-                    .map_or_else(|| Arc::from(noosync_input::platform()), |p| p.0),
-            ),
+            kvm: kvm::KvmState::new(input_platform),
             progress: progress::ProgressRegistry::default(),
             discovery: Mutex::default(),
             started: Instant::now(),

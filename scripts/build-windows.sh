@@ -13,8 +13,8 @@ docker run --rm --user "$(id -u):$(id -g)" \
   -v "$HOME/.cargo/registry:/cargo/registry" \
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/src/target-windows \
   -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}" \
-  "$IMG" cargo build --release --locked --target x86_64-pc-windows-gnu \
-    -p noosync-agent -p noosync-cli -p noosync-desktop
+  "$IMG" sh -c "${WINDOWS_CMD:-cargo build --release --locked --target x86_64-pc-windows-gnu -p noosync-agent -p noosync-cli -p noosync-desktop}"
+[ -n "${WINDOWS_CMD:-}" ] && exit 0
 for b in noosyncd noosync noosync-desktop; do
   cp "$ROOT/target-windows/x86_64-pc-windows-gnu/release/$b.exe" "$ROOT/dist/windows/"
 done
