@@ -26,20 +26,21 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, MSG, MSLLHOOKSTRUCT, PostMessageW,
     PostThreadMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLIPBOARDUPDATE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    SM_YVIRTUALSCREEN, SetCursorPos, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLIPBOARDUPDATE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
 };
 
 use crate::backend::*;
@@ -56,6 +57,22 @@ const HID_NUMLOCK: u32 = 0x53;
 const HID_PAUSE: u32 = 0x48;
 const LLKHF_EXTENDED: u32 = 0x01;
 const LLKHF_UP: u32 = 0x80;
+const LLKHF_INJECTED: u32 = 0x10;
+/// Modifiers whose held state is carried across the edge: (VK, HID usage,
+/// scan code with 0xE000 for extended keys).
+const MODIFIERS: [(i32, u32, u16); 8] = [
+    (0xA2, 0xE0, 0x1D),   // Left Ctrl
+    (0xA0, 0xE1, 0x2A),   // Left Shift
+    (0xA4, 0xE2, 0x38),   // Left Alt
+    (0x5B, 0xE3, 0xE05B), // Left Win
+    (0xA3, 0xE4, 0xE01D), // Right Ctrl
+    (0xA1, 0xE5, 0x36),   // Right Shift
+    (0xA5, 0xE6, 0xE038), // Right Alt
+    (0x5C, 0xE7, 0xE05C), // Right Win
+];
+/// Hook callbacks seen (any event); the watchdog compares it with cursor moves.
+static HOOK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const WATCHDOG_TIMER_MS: u32 = 2000;
 const XBUTTON1: u16 = 1;
 const WHEEL_DELTA: i32 = 120;
 
@@ -314,17 +331,49 @@ fn start_capture_threads(
         // the message loop they require.
         unsafe {
             let hmod = GetModuleHandleW(null());
-            let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
-            let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hmod, 0);
+            let mut mh = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
+            let mut kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hmod, 0);
             let _ = tid_tx.send(GetCurrentThreadId());
             if mh.is_null() || kh.is_null() {
                 let _ = hook_etx
                     .blocking_send(CaptureEvent::Failed("could not install input hooks".into()));
             }
+            // Watchdog: Windows silently removes a low-level hook whose
+            // callback once took too long (LowLevelHooksTimeout). If the
+            // cursor moved but no callback came, install the hooks again.
+            let timer = SetTimer(null_mut(), 0, WATCHDOG_TIMER_MS, None);
+            let mut last_calls = HOOK_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+            let mut last_pos = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut last_pos);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if msg.message == WM_TIMER && msg.hwnd.is_null() {
+                    let calls = HOOK_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+                    let mut pos = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pos);
+                    let moved = pos.x != last_pos.x || pos.y != last_pos.y;
+                    if moved && calls == last_calls {
+                        tracing::warn!(
+                            "input hooks stopped receiving events; installing them again"
+                        );
+                        if !mh.is_null() {
+                            UnhookWindowsHookEx(mh);
+                        }
+                        if !kh.is_null() {
+                            UnhookWindowsHookEx(kh);
+                        }
+                        mh = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
+                        kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hmod, 0);
+                    }
+                    last_calls = calls;
+                    last_pos = pos;
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if timer != 0 {
+                KillTimer(null_mut(), timer);
             }
             if !mh.is_null() {
                 UnhookWindowsHookEx(mh);
@@ -376,6 +425,7 @@ fn start_capture_threads(
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    HOOK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if code >= 0 {
         // SAFETY: for WH_MOUSE_LL, lparam points to an MSLLHOOKSTRUCT.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
@@ -433,6 +483,46 @@ fn on_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
             x: x as f32,
             y: y as f32,
         });
+        // Modifiers held while crossing (Ctrl+drag, Alt+Tab...) stay held
+        // on the other device and are released here, so none gets stuck.
+        let held: Vec<(u32, u16)> = MODIFIERS
+            .iter()
+            .filter(|(vk, _, _)| {
+                // SAFETY: plain key state query.
+                (unsafe { GetAsyncKeyState(*vk) } as u16 & 0x8000) != 0
+            })
+            .map(|&(_, usage, scan)| (usage, scan))
+            .collect();
+        if !held.is_empty() {
+            for &(usage, _) in &held {
+                let _ = st.tx.try_send(CaptureEvent::Input(InputEvent::Key {
+                    usage,
+                    pressed: true,
+                }));
+            }
+            // Not from inside the hook: SendInput would re-enter it.
+            std::thread::spawn(move || {
+                let ups: Vec<INPUT> = held
+                    .iter()
+                    .map(|&(_, scan)| {
+                        let ext = if scan & 0xE000 != 0 {
+                            KEYEVENTF_EXTENDEDKEY
+                        } else {
+                            0
+                        };
+                        key(0, scan & 0xFF, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP | ext)
+                    })
+                    .collect();
+                // SAFETY: a valid array of INPUT structures.
+                unsafe {
+                    SendInput(
+                        ups.len() as u32,
+                        ups.as_ptr(),
+                        std::mem::size_of::<INPUT>() as i32,
+                    );
+                }
+            });
+        }
         return Some(1);
     }
     let hi = (info.mouseData >> 16) as u16;
@@ -493,6 +583,7 @@ fn on_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    HOOK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if code >= 0 {
         // SAFETY: for WH_KEYBOARD_LL, lparam points to a KBDLLHOOKSTRUCT.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
@@ -511,6 +602,12 @@ fn on_key(info: &KBDLLHOOKSTRUCT) -> Option<LRESULT> {
     let st = g.as_mut()?;
     if !st.active {
         return None;
+    }
+    // Keys synthesised by other programs (Unikey and other IMEs rewrite
+    // what is typed) are not forwarded: the other device's own IME handles
+    // typing there. They are still swallowed so nothing leaks locally.
+    if info.flags & LLKHF_INJECTED != 0 {
+        return Some(1);
     }
     let pressed = info.flags & LLKHF_UP == 0;
     // AltGr sends a fake Left Ctrl with scan code 0x21D first: drop it.

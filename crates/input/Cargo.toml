@@ -22,8 +22,10 @@ ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "re
 reis = { version = "0.7.1", features = ["tokio"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 futures-util = { version = "0.3", default-features = false }
+rustix = { version = "1", default-features = false, features = ["std", "time"] }
 
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

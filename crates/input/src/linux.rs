@@ -564,10 +564,26 @@ async fn run_session(
         write_token(token_file, t);
     }
     let clipboard_ok = cb.is_some() && started.is_clipboard_enabled();
+    // Prefer libei (absolute pointer); the D-Bus calls are the fallback.
+    let (mut eis, mut ei_events) = match connect_ei(&rd, &session).await {
+        Ok((o, e)) => {
+            tracing::info!(
+                absolute = o.absolute(),
+                devices = o.devices.len(),
+                "input injection via libei"
+            );
+            (Some(o), Some(e))
+        }
+        Err(e) => {
+            tracing::info!("libei not available, injecting through D-Bus: {e}");
+            (None, None)
+        }
+    };
+    let absolute = eis.as_ref().is_some_and(EiOut::absolute);
     let ready = |inject: &Option<mpsc::Sender<InjectEvent>>,
                  clip: &Option<mpsc::Sender<ClipboardEvent>>| {
         if let Some(i) = inject {
-            let _ = i.try_send(InjectEvent::Ready { absolute: false });
+            let _ = i.try_send(InjectEvent::Ready { absolute });
         }
         if let Some(c) = clip {
             let _ = c.try_send(if clipboard_ok {
@@ -604,7 +620,12 @@ async fn run_session(
             }
             w = work.recv() => match w {
                 None => break,
-                Some(Work::Inject(evs)) => inject_events(&rd, &session, &evs).await?,
+                Some(Work::Inject(evs)) => {
+                    let sent = eis.as_mut().is_some_and(|o| o.send(&evs));
+                    if !sent {
+                        inject_events(&rd, &session, &evs).await?;
+                    }
+                }
                 Some(Work::SetText(text)) => {
                     if let Some(cb) = cb.as_ref().filter(|_| clipboard_ok) {
                         *current_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
@@ -660,6 +681,17 @@ async fn run_session(
                 };
                 let _ = cb.selection_write_done(&session, serial, ok).await;
             }
+            ev = async { ei_events.as_mut()?.next().await }, if ei_events.is_some() => {
+                let alive = match ev {
+                    Some(Ok(ev)) => eis.as_mut().is_some_and(|o| o.handle(ev)),
+                    _ => false,
+                };
+                if !alive {
+                    tracing::warn!("libei connection ended; injecting through D-Bus");
+                    eis = None;
+                    ei_events = None;
+                }
+            }
             _ = closed.next() => return Err("the remote desktop session was closed by the system".into()),
         }
         if inject.is_none() && clip.is_none() {
@@ -668,6 +700,234 @@ async fn run_session(
     }
     let _ = session.close().await;
     Ok(())
+}
+
+// ======================================================= libei (sender)
+
+/// Injection through libei, which the RemoteDesktop portal hands out with
+/// `ConnectToEIS` (GNOME 46+). Unlike the D-Bus calls it has an absolute
+/// pointer, so the pointer lands exactly where the controller's virtual
+/// cursor is: no drift, and the return edge matches.
+struct EiOut {
+    context: ei::Context,
+    conn: reis::event::Connection,
+    /// Devices the compositor resumed, with whether we started emulating.
+    devices: Vec<reis::event::Device>,
+    sequence: u32,
+}
+
+fn monotonic_us() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(t.tv_nsec).unwrap_or(0) / 1000
+}
+
+impl EiOut {
+    fn device(&self, cap: DeviceCapability) -> Option<&reis::event::Device> {
+        self.devices.iter().find(|d| d.has_capability(cap))
+    }
+
+    fn absolute(&self) -> bool {
+        self.device(DeviceCapability::PointerAbsolute).is_some()
+    }
+
+    /// Handle a protocol event; returns false when the connection ended.
+    fn handle(&mut self, ev: EiEvent) -> bool {
+        match ev {
+            EiEvent::SeatAdded(seat) => {
+                seat.seat.bind_capabilities(
+                    DeviceCapability::Pointer
+                        | DeviceCapability::PointerAbsolute
+                        | DeviceCapability::Keyboard
+                        | DeviceCapability::Scroll
+                        | DeviceCapability::Button,
+                );
+            }
+            EiEvent::DeviceResumed(d) => {
+                let dev = d.device.clone();
+                dev.device()
+                    .start_emulating(self.conn.serial(), self.sequence);
+                self.sequence = self.sequence.wrapping_add(1);
+                tracing::debug!(name = ?dev.name(), regions = ?dev.regions(), "libei device ready");
+                self.devices.retain(|x| x.device() != dev.device());
+                self.devices.push(dev);
+            }
+            EiEvent::DevicePaused(d) => {
+                self.devices.retain(|x| x.device() != d.device.device());
+            }
+            EiEvent::DeviceRemoved(d) => {
+                self.devices.retain(|x| x.device() != d.device.device());
+            }
+            EiEvent::Disconnected(_) => return false,
+            _ => {}
+        }
+        let _ = self.context.flush();
+        true
+    }
+
+    /// Clamp a point into the absolute device's regions (logical pixels).
+    fn clamp_abs(dev: &reis::event::Device, x: f32, y: f32) -> (f32, f32) {
+        let regions = dev.regions();
+        if regions.is_empty() {
+            return (x.max(0.0), y.max(0.0));
+        }
+        let inside = |r: &reis::event::Region| {
+            x >= r.x as f32
+                && y >= r.y as f32
+                && x < (r.x + r.width) as f32
+                && y < (r.y + r.height) as f32
+        };
+        if regions.iter().any(inside) {
+            return (x, y);
+        }
+        // Nearest point of the nearest region.
+        regions
+            .iter()
+            .map(|r| {
+                let cx = x.clamp(r.x as f32, (r.x + r.width) as f32 - 1.0);
+                let cy = y.clamp(r.y as f32, (r.y + r.height) as f32 - 1.0);
+                ((cx - x).powi(2) + (cy - y).powi(2), cx, cy)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or((x, y), |(_, cx, cy)| (cx, cy))
+    }
+
+    /// Send a batch. Returns false if a needed device is missing (the
+    /// caller then falls back to the D-Bus calls).
+    fn send(&mut self, evs: &[InputEvent]) -> bool {
+        let mut touched: Vec<reis::event::Device> = Vec::new();
+        let mut touch = |d: &reis::event::Device| {
+            if !touched.iter().any(|t| t.device() == d.device()) {
+                touched.push(d.clone());
+            }
+        };
+        for ev in evs {
+            match *ev {
+                InputEvent::Motion { dx, dy, x, y } => {
+                    if let Some(d) = self.device(DeviceCapability::PointerAbsolute)
+                        && let Some(p) = d.interface::<ei::PointerAbsolute>()
+                    {
+                        let (x, y) = Self::clamp_abs(d, x, y);
+                        p.motion_absolute(x, y);
+                        touch(d);
+                    } else if let Some(d) = self.device(DeviceCapability::Pointer)
+                        && let Some(p) = d.interface::<ei::Pointer>()
+                    {
+                        p.motion_relative(dx, dy);
+                        touch(d);
+                    } else {
+                        return false;
+                    }
+                }
+                InputEvent::Button { code, pressed } => {
+                    let Some(d) = self.device(DeviceCapability::Button) else {
+                        return false;
+                    };
+                    let Some(b) = d.interface::<ei::Button>() else {
+                        return false;
+                    };
+                    b.button(
+                        code,
+                        if pressed {
+                            ei::button::ButtonState::Press
+                        } else {
+                            ei::button::ButtonState::Released
+                        },
+                    );
+                    touch(d);
+                }
+                InputEvent::Scroll {
+                    dx,
+                    dy,
+                    discrete_x,
+                    discrete_y,
+                } => {
+                    let Some(d) = self.device(DeviceCapability::Scroll) else {
+                        return false;
+                    };
+                    let Some(sc) = d.interface::<ei::Scroll>() else {
+                        return false;
+                    };
+                    if discrete_x != 0 || discrete_y != 0 {
+                        // 120 = one wheel detent.
+                        sc.scroll_discrete(
+                            discrete_x.saturating_mul(120),
+                            discrete_y.saturating_mul(120),
+                        );
+                    } else if dx != 0.0 || dy != 0.0 {
+                        sc.scroll(dx, dy);
+                    }
+                    touch(d);
+                }
+                InputEvent::Key { usage, pressed } => {
+                    let Some(code) = keymap::evdev_from_hid(usage) else {
+                        continue;
+                    };
+                    let Some(d) = self.device(DeviceCapability::Keyboard) else {
+                        return false;
+                    };
+                    let Some(k) = d.interface::<ei::Keyboard>() else {
+                        return false;
+                    };
+                    k.key(
+                        code,
+                        if pressed {
+                            ei::keyboard::KeyState::Press
+                        } else {
+                            ei::keyboard::KeyState::Released
+                        },
+                    );
+                    touch(d);
+                }
+            }
+        }
+        let now = monotonic_us();
+        for d in &touched {
+            d.device().frame(self.conn.serial(), now);
+        }
+        self.context.flush().is_ok()
+    }
+}
+
+type EiStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<EiEvent, reis::Error>>>>;
+
+/// Connect libei on the RemoteDesktop session and wait (briefly) for the
+/// compositor's devices.
+async fn connect_ei(
+    rd: &RemoteDesktop,
+    session: &ashpd::desktop::Session<RemoteDesktop>,
+) -> Result<(EiOut, EiStream), BoxError> {
+    let fd = rd.connect_to_eis(session, Default::default()).await?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(true)?;
+    let context = ei::Context::new(stream)?;
+    context.flush()?;
+    let (conn, events) = context
+        .handshake_tokio("noosync", ei::handshake::ContextType::Sender)
+        .await?;
+    let mut events: EiStream = Box::pin(events);
+    let mut out = EiOut {
+        context,
+        conn,
+        devices: Vec::new(),
+        sequence: 1,
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(out.absolute() && out.device(DeviceCapability::Keyboard).is_some()) {
+        match tokio::time::timeout_at(deadline, events.next()).await {
+            Ok(Some(Ok(ev))) => {
+                if !out.handle(ev) {
+                    return Err("libei disconnected".into());
+                }
+            }
+            Ok(Some(Err(e))) => return Err(e.into()),
+            Ok(None) => return Err("libei connection ended".into()),
+            Err(_) => break,
+        }
+    }
+    if out.devices.is_empty() {
+        return Err("libei offered no input devices".into());
+    }
+    Ok((out, events))
 }
 
 async fn inject_events(
