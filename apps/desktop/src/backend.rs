@@ -71,13 +71,15 @@ pub enum Command {
 #[derive(Clone)]
 pub struct Backend {
     pub state: Arc<Mutex<State>>,
-    tx: mpsc::UnboundedSender<Command>,
+    tx: mpsc::Sender<Command>,
 }
 
 impl Backend {
     pub fn start(ctx: egui::Context, paths: Paths) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
-        let (tx, rx) = mpsc::unbounded_channel();
+        // Bounded: commands come from clicks; if the worker is stalled, extra
+        // clicks are dropped rather than queued without limit.
+        let (tx, rx) = mpsc::channel(64);
         let st = state.clone();
         let spawned = std::thread::Builder::new()
             .name("noosync-ui-backend".into())
@@ -101,7 +103,9 @@ impl Backend {
     }
 
     pub fn send(&self, cmd: Command) {
-        let _ = self.tx.send(cmd);
+        if self.tx.try_send(cmd).is_err() {
+            notice(&self.state, "Busy, please try again.", true);
+        }
     }
 }
 
@@ -125,7 +129,7 @@ async fn worker(
     ctx: egui::Context,
     paths: Paths,
     state: Arc<Mutex<State>>,
-    mut rx: mpsc::UnboundedReceiver<Command>,
+    mut rx: mpsc::Receiver<Command>,
 ) {
     loop {
         match Client::connect(&paths).await {
@@ -231,7 +235,7 @@ async fn session(
     ctx: &egui::Context,
     client: &Arc<Client>,
     state: &Arc<Mutex<State>>,
-    rx: &mut mpsc::UnboundedReceiver<Command>,
+    rx: &mut mpsc::Receiver<Command>,
 ) -> Result<(), noosync_ipc::IpcError> {
     let mut events = client.subscribe().await?;
     refresh_all(client, state).await?;
