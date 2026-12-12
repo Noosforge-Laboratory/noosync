@@ -10,7 +10,6 @@ authors.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-tracing.workspace = true
 tokio.workspace = true
 serde.workspace = true
 
@@ -18,6 +17,7 @@ serde.workspace = true
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tracing.workspace = true
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast", "input_capture", "clipboard"] }
 reis = { version = "0.7.1", features = ["tokio"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

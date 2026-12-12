@@ -379,10 +379,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code >= 0 {
         // SAFETY: for WH_MOUSE_LL, lparam points to an MSLLHOOKSTRUCT.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if info.dwExtraInfo != MAGIC {
-            if let Some(r) = on_mouse(wparam as u32, info) {
-                return r;
-            }
+        if info.dwExtraInfo != MAGIC
+            && let Some(r) = on_mouse(wparam as u32, info)
+        {
+            return r;
         }
     }
     // SAFETY: forwarding the unmodified hook arguments.
@@ -486,10 +486,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 {
         // SAFETY: for WH_KEYBOARD_LL, lparam points to a KBDLLHOOKSTRUCT.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        if info.dwExtraInfo != MAGIC {
-            if let Some(r) = on_key(info) {
-                return r;
-            }
+        if info.dwExtraInfo != MAGIC
+            && let Some(r) = on_key(info)
+        {
+            return r;
         }
     }
     // SAFETY: forwarding the unmodified hook arguments.
@@ -609,14 +609,13 @@ unsafe extern "system" fn clip_wndproc(
     match msg {
         WM_CLIPBOARDUPDATE => {
             // SAFETY: called on the window's thread with its own handle.
-            if let Some(text) = unsafe { read_text(hwnd) } {
-                if let Some(tx) = CLIP_EVENTS
+            if let Some(text) = unsafe { read_text(hwnd) }
+                && let Some(tx) = CLIP_EVENTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
-                {
-                    let _ = tx.try_send(ClipboardEvent::Changed(text));
-                }
+            {
+                let _ = tx.try_send(ClipboardEvent::Changed(text));
             }
             0
         }

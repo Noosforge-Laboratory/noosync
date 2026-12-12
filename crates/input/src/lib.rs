@@ -23,7 +23,7 @@ pub fn platform(state_dir: &std::path::Path) -> Box<dyn Platform> {
     #[cfg(windows)]
     {
         let _ = state_dir;
-        return Box::new(win::WindowsPlatform::new());
+        Box::new(win::WindowsPlatform::new())
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
