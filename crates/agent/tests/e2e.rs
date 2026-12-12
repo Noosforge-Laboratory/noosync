@@ -320,6 +320,7 @@ async fn unpaired_and_revoked_devices_are_refused() {
                 modified_unix: 0,
             }],
             total_bytes: 1,
+            purpose: String::new(),
         })),
     )
     .await

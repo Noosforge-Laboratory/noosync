@@ -33,6 +33,33 @@ released.
 ## Links ("send this tab")
 `noosync link <device> <url>`, or "Send link…" on a device in the app. The receiver needs to have granted `TRANSFER`. Only `http(s)` URLs without whitespace or control characters, at most 4 KiB, are accepted. The receiver **only shows** the link (app banner with Open / Copy / Dismiss; `noosync links`). Nothing is opened automatically. The newest 50 are kept in memory, and sending and receiving are audited.
 
+## Copy and paste of files and images
+Clipboard sync carries text, **images** and **files** between devices that allow `CLIPBOARD`.
+
+- **Images** travel as PNG in a `ClipboardImage` message on the input link (default limit 12 MiB).
+  - **Windows** reads the registered `PNG` format, or else converts `CF_DIB` (24/32-bit) to PNG. It writes both `PNG` and a 32-bit `CF_DIB`.
+  - **Linux** uses the portal's `image/png`.
+- **Files** copied in Explorer (`CF_HDROP`) or Nautilus (`x-special/gnome-copied-files`, `text/uri-list`) are sent ahead at once, as a transfer with purpose `clipboard`.
+  - The sender also needs `TRANSFER`. The receiver accepts it without a prompt, because `CLIPBOARD` covers it.
+  - The files go to the receiver's private cache (`<data>/clipboard/<id>/`, cleaned after 24 h), not to Downloads.
+  - When the transfer completes, the receiver's clipboard holds those files, so Paste in the file manager gives them:
+    - Windows: `CF_HDROP` plus `Preferred DropEffect` = copy.
+    - Linux: GNOME's copied-files format and a uri-list.
+  - Total size limit per copy: 2 GiB (`kvm.clipboard_files_max_bytes`).
+  - On Linux only local absolute `file://` paths are accepted; `..`, other hosts and NUL are refused.
+- **No echo.** The fingerprint of the last applied content (files compare by name and size) stops the receiver's own clipboard change from bouncing back.
+
+Measured on the real pair (13 Dec 2026):
+
+| Direction | Content | Result |
+|---|---|---|
+| Windows → laptop | 2 files (a text file and 3 MB random data), copied with `Set-Clipboard -Path` | The laptop clipboard offered both as GNOME copied files within 6 s; SHA-256 of the 3 MB file identical |
+| Laptop → Windows | 2 files (5 MB random data and a file with a Vietnamese name) | `Get-Clipboard -Format FileDropList` on Windows listed both; SHA-256 identical |
+| Windows → laptop | 320×200 image from `Clipboard.SetImage` | Arrived as 320×200 RGBA PNG; colours and orientation checked by eye |
+| Laptop → Windows | 240×160 PNG via `wl-copy` | `Clipboard.GetImage()` returned 240×160 with exact pixel colours on both halves |
+
+Paste in Nautilus and Explorer by hand has not been tried yet; the clipboard contents were checked with `wl-paste` and PowerShell.
+
 ## Sound ("play its sound here")
 `noosync audio listen <device>`, or "Play its sound here" on a device in the app. The source device must grant `AUDIO` ("Hear my sound"). The source captures its own speaker output: on Linux, a PipeWire stream with `stream.capture.sink` (the default output's monitor); on Windows, WASAPI loopback through `cpal`. It sends 48 kHz stereo 16-bit PCM in 10 ms chunks (~1.5 Mbit/s, no compression yet). The listener plays it through a jitter buffer that starts at 40 ms and trims above 150 ms. While the source is silent it sends empty keepalive chunks. Two devices never play each other's sound at the same time, to prevent an echo loop. Listening is saved and resumed at start, and a dropped link is retried every 3 s. Revoking `AUDIO` ends the session within 1 s.
 

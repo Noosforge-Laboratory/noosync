@@ -85,6 +85,10 @@ pub struct InjectHandle {
 pub enum ClipboardCmd {
     /// Make `text` the local clipboard content.
     SetText(String),
+    /// Put a PNG image on the local clipboard.
+    SetImage(Vec<u8>),
+    /// Put local files on the clipboard (as if copied in the file manager).
+    SetFiles(Vec<std::path::PathBuf>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +97,10 @@ pub enum ClipboardEvent {
     Ready,
     /// The local clipboard now holds this text (changed by a local app).
     Changed(String),
+    /// The local clipboard now holds an image (PNG).
+    ChangedImage(Vec<u8>),
+    /// Files were copied in a local file manager.
+    ChangedFiles(Vec<std::path::PathBuf>),
     Failed(String),
 }
 

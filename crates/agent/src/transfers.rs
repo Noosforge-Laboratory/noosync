@@ -44,6 +44,8 @@ pub struct Incoming {
     tracker: Arc<Tracker>,
     chunk_size: usize,
     cancel: watch::Sender<bool>,
+    /// Files copied on the sender: put them on our clipboard when complete.
+    clipboard: bool,
 }
 
 struct PendingPrompt {
@@ -57,6 +59,8 @@ pub struct TransferState {
     outgoing: Mutex<HashMap<String, Outgoing>>,
     incoming: Mutex<HashMap<String, Arc<Incoming>>>,
     prompts: Mutex<HashMap<String, PendingPrompt>>,
+    /// Outgoing transfers that carry copied files ("clipboard" purpose).
+    purposes: Mutex<HashMap<String, &'static str>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -70,6 +74,7 @@ impl TransferState {
             outgoing: Mutex::default(),
             incoming: Mutex::default(),
             prompts: Mutex::default(),
+            purposes: Mutex::default(),
         }
     }
 
@@ -115,6 +120,18 @@ pub async fn start_send(
     peer: DeviceId,
     paths: Vec<PathBuf>,
 ) -> Result<String, AgentError> {
+    start_send_purpose(inner, peer, paths, "", u64::MAX).await
+}
+
+/// Like [`start_send`], for a purpose ("clipboard": copied files) and with a
+/// size limit.
+pub async fn start_send_purpose(
+    inner: &Arc<Inner>,
+    peer: DeviceId,
+    paths: Vec<PathBuf>,
+    purpose: &'static str,
+    max_bytes: u64,
+) -> Result<String, AgentError> {
     let dev = inner
         .trust
         .get(peer)?
@@ -131,7 +148,16 @@ pub async fn start_send(
             "skipping symlinks/special files"
         );
     }
+    if manifest.total_bytes() > max_bytes {
+        return Err(AgentError::Invalid(format!(
+            "{} bytes is more than the limit of {max_bytes}",
+            manifest.total_bytes()
+        )));
+    }
     let id = noosync_core::util::random_id()?;
+    if !purpose.is_empty() {
+        lock(&inner.transfer_state.purposes).insert(id.clone(), purpose);
+    }
     let location = describe_sources(&manifest);
     inner.transfers.create(
         &id,
@@ -295,6 +321,9 @@ fn spawn_outgoing(inner: &Arc<Inner>, id: String) {
         }
         let _ = inner.transfers.set_status(&id, status, error.as_deref());
         lock(&inner.transfer_state.outgoing).remove(&id);
+        if status.is_terminal() {
+            lock(&inner.transfer_state.purposes).remove(&id);
+        }
         inner.progress.remove(&id);
         tracing::info!(%id, status = status.as_str(), error = error.as_deref().unwrap_or(""), "outgoing transfer finished");
         inner.transfer_changed(&id);
@@ -397,6 +426,11 @@ async fn outgoing_session(
     let conn = crate::connections::connect_to(inner, peer).await?;
     let (mut csend, mut crecv) = conn.open_bi().await?;
     let cfg = inner.cfg();
+    let purpose = lock(&inner.transfer_state.purposes)
+        .get(id)
+        .copied()
+        .unwrap_or_default()
+        .to_string();
     write_envelope(
         &mut csend,
         &pb::Envelope::new(Body::TransferOffer(pb::TransferOffer {
@@ -404,6 +438,7 @@ async fn outgoing_session(
             sender: Some(inner.local_info()),
             entries: manifest.to_wire(),
             total_bytes: manifest.total_bytes(),
+            purpose,
         })),
     )
     .await?;
@@ -615,6 +650,26 @@ pub async fn handle_offer(
         .get(peer)?
         .ok_or_else(|| AgentError::NotPaired(peer.short()))?;
     let cfg = inner.cfg();
+    // Copied files: allowed by the CLIPBOARD permission, never prompted,
+    // delivered to a private cache instead of Downloads.
+    let clipboard = offer.purpose == "clipboard";
+    if clipboard
+        && !(cfg.kvm.clipboard
+            && matches!(
+                inner
+                    .trust
+                    .authorize(peer, noosync_permissions::Capability::Clipboard),
+                Ok(Ok(_))
+            ))
+    {
+        return reject(
+            &mut send,
+            &id,
+            pb::ErrorCode::Unauthorized,
+            "clipboard sharing is not allowed for this device",
+        )
+        .await;
+    }
 
     let (plan, completed, needs_consent) = match inner.transfers.get(&id)? {
         Some(rec) if rec.direction == Direction::Incoming && rec.peer == peer.to_string() => {
@@ -669,7 +724,11 @@ pub async fn handle_offer(
             .await;
         }
         None => {
-            let dest = cfg.download_dir(&inner.paths);
+            let dest = if clipboard {
+                inner.paths.data_dir.join("clipboard").join(&id)
+            } else {
+                cfg.download_dir(&inner.paths)
+            };
             let policy = ReceivePolicy {
                 max_file_size: cfg.transfer.max_file_size,
                 max_transfer_size: cfg.transfer.max_transfer_size,
@@ -713,7 +772,7 @@ pub async fn handle_offer(
         return reject(&mut send, &id, e.code(), e.to_string()).await;
     }
 
-    if needs_consent && !device.auto_accept {
+    if needs_consent && !device.auto_accept && !clipboard {
         let prompt = TransferPrompt {
             transfer_id: id.clone(),
             device_id: peer.to_string(),
@@ -783,6 +842,7 @@ pub async fn handle_offer(
         tracker,
         chunk_size: cfg.transfer.chunk_size,
         cancel: cancel_tx,
+        clipboard,
     });
     lock(&inner.transfer_state.incoming).insert(id.clone(), state.clone());
     inner
@@ -905,6 +965,17 @@ fn complete_incoming(inner: &Arc<Inner>, state: &Arc<Incoming>) {
     inner.progress.remove(id);
     tracing::info!(%id, dest = %state.plan.dest_root.display(), "incoming transfer completed");
     inner.transfer_changed(id);
+    if state.clipboard {
+        // The copied items themselves (top level), not their contents.
+        let roots: Vec<PathBuf> = state
+            .plan
+            .entries
+            .iter()
+            .filter(|e| !e.path.contains('/'))
+            .map(|e| e.local.clone())
+            .collect();
+        crate::kvm::apply_remote_files(inner, state.peer, roots);
+    }
 }
 
 async fn file_error(

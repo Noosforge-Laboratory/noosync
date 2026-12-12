@@ -16,11 +16,13 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
-    SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -33,6 +35,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
     SendInput,
 };
+use windows_sys::Win32::UI::Shell::DragQueryFileW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, MSG, MSLLHOOKSTRUCT, PostMessageW,
@@ -631,7 +634,11 @@ fn on_key(info: &KBDLLHOOKSTRUCT) -> Option<LRESULT> {
 // ============================================================== clipboard
 
 static CLIP_EVENTS: Mutex<Option<mpsc::Sender<ClipboardEvent>>> = Mutex::new(None);
-static CLIP_PENDING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static CLIP_PENDING: Mutex<VecDeque<ClipboardCmd>> = Mutex::new(VecDeque::new());
+const CF_DIB: u32 = 8;
+const CF_HDROP: u32 = 15;
+const MAX_IMAGE: usize = 15 * 1024 * 1024;
+const MAX_FILES: u32 = 10_000;
 const WM_SET_TEXT: u32 = WM_APP + 1;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -694,11 +701,11 @@ fn start_clipboard_threads(
         return Ok(());
     }
     spawn("noosync-clipboard-cmd", move || {
-        while let Some(ClipboardCmd::SetText(text)) = crx.blocking_recv() {
+        while let Some(cmd) = crx.blocking_recv() {
             CLIP_PENDING
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push_back(text);
+                .push_back(cmd);
             // SAFETY: the window lives as long as the clipboard thread.
             unsafe {
                 PostMessageW(hwnd as HWND, WM_SET_TEXT, 0, 0);
@@ -716,25 +723,28 @@ unsafe extern "system" fn clip_wndproc(
     match msg {
         WM_CLIPBOARDUPDATE => {
             // SAFETY: called on the window's thread with its own handle.
-            if let Some(text) = unsafe { read_text(hwnd) }
+            if let Some(ev) = unsafe { read_clipboard(hwnd) }
                 && let Some(tx) = CLIP_EVENTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
             {
-                let _ = tx.try_send(ClipboardEvent::Changed(text));
+                let _ = tx.try_send(ev);
             }
             0
         }
         WM_SET_TEXT => {
-            let pending: Vec<String> = CLIP_PENDING
+            let pending: Vec<ClipboardCmd> = CLIP_PENDING
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .drain(..)
                 .collect();
-            if let Some(text) = pending.last() {
-                // SAFETY: as above.
-                unsafe { write_text(hwnd, text) };
+            match pending.last() {
+                // SAFETY (all three): as above.
+                Some(ClipboardCmd::SetText(text)) => unsafe { write_text(hwnd, text) },
+                Some(ClipboardCmd::SetImage(png)) => unsafe { write_image(hwnd, png) },
+                Some(ClipboardCmd::SetFiles(files)) => unsafe { write_files(hwnd, files) },
+                None => {}
             }
             0
         }
@@ -752,6 +762,280 @@ unsafe fn open_clipboard(hwnd: HWND) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     false
+}
+
+fn registered_format(name: &str) -> u32 {
+    let w = wide(name);
+    // SAFETY: a valid NUL-terminated wide string.
+    unsafe { RegisterClipboardFormatW(w.as_ptr()) }
+}
+
+/// Copy a clipboard handle's bytes (at most `limit`).
+///
+/// # Safety
+/// The clipboard must be open and `h` a global memory handle from it.
+unsafe fn global_bytes(h: *mut core::ffi::c_void, limit: usize) -> Option<Vec<u8>> {
+    // SAFETY: per the caller's contract.
+    unsafe {
+        let n = GlobalSize(h);
+        if n == 0 || n > limit {
+            return None;
+        }
+        let p = GlobalLock(h) as *const u8;
+        if p.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(p, n).to_vec();
+        GlobalUnlock(h);
+        Some(v)
+    }
+}
+
+/// What is on the clipboard: copied files, then an image, then text.
+unsafe fn read_clipboard(hwnd: HWND) -> Option<ClipboardEvent> {
+    // SAFETY: called on the window's thread.
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP) != 0
+            && let Some(files) = read_files(hwnd)
+        {
+            return Some(ClipboardEvent::ChangedFiles(files));
+        }
+        let png = registered_format("PNG");
+        if (IsClipboardFormatAvailable(png) != 0 || IsClipboardFormatAvailable(CF_DIB) != 0)
+            && let Some(img) = read_image(hwnd, png)
+        {
+            return Some(ClipboardEvent::ChangedImage(img));
+        }
+        read_text(hwnd).map(ClipboardEvent::Changed)
+    }
+}
+
+unsafe fn read_files(hwnd: HWND) -> Option<Vec<std::path::PathBuf>> {
+    // SAFETY: standard clipboard protocol; DragQueryFileW on the HDROP.
+    unsafe {
+        if !open_clipboard(hwnd) {
+            return None;
+        }
+        let h = GetClipboardData(CF_HDROP);
+        let mut out = Vec::new();
+        if !h.is_null() {
+            let count = DragQueryFileW(h, u32::MAX, null_mut(), 0).min(MAX_FILES);
+            for i in 0..count {
+                let len = DragQueryFileW(h, i, null_mut(), 0);
+                if len == 0 || len > 32_767 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let got = DragQueryFileW(h, i, buf.as_mut_ptr(), buf.len() as u32);
+                buf.truncate(got as usize);
+                out.push(std::path::PathBuf::from(String::from_utf16_lossy(&buf)));
+            }
+        }
+        CloseClipboard();
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+unsafe fn read_image(hwnd: HWND, png_format: u32) -> Option<Vec<u8>> {
+    // SAFETY: standard clipboard protocol.
+    unsafe {
+        if !open_clipboard(hwnd) {
+            return None;
+        }
+        let mut out = None;
+        let h = GetClipboardData(png_format);
+        if !h.is_null() {
+            out = global_bytes(h, MAX_IMAGE).filter(|b| b.starts_with(b"\x89PNG"));
+        }
+        if out.is_none() {
+            let h = GetClipboardData(CF_DIB);
+            if !h.is_null() {
+                out = global_bytes(h, 256 * 1024 * 1024).and_then(|d| dib_to_png(&d));
+            }
+        }
+        CloseClipboard();
+        out.filter(|b| b.len() <= MAX_IMAGE)
+    }
+}
+
+/// CF_DIB (BITMAPINFOHEADER + pixels, 24 or 32 bits) to PNG.
+fn dib_to_png(d: &[u8]) -> Option<Vec<u8>> {
+    let u32_at = |o: usize| {
+        d.get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let header = u32_at(0)? as usize;
+    let w = i32::from_le_bytes(d.get(4..8)?.try_into().ok()?);
+    let h = i32::from_le_bytes(d.get(8..12)?.try_into().ok()?);
+    let bpp = u16::from_le_bytes(d.get(14..16)?.try_into().ok()?);
+    let compression = u32_at(16)?;
+    let colors = u32_at(32)? as usize;
+    if w <= 0 || h == 0 || w > 16384 || h.unsigned_abs() > 16384 || !(bpp == 24 || bpp == 32) {
+        return None;
+    }
+    let (w, top_down, h) = (w as usize, h < 0, h.unsigned_abs() as usize);
+    // BI_BITFIELDS with a 40-byte header: three masks follow it.
+    let masks = if compression == 3 && header == 40 {
+        12
+    } else {
+        0
+    };
+    if compression != 0 && compression != 3 {
+        return None;
+    }
+    let offset = header + masks + colors * 4;
+    let stride = (w * usize::from(bpp)).div_ceil(32) * 4;
+    let px = d.get(offset..offset + stride * h)?;
+    let step = usize::from(bpp / 8);
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut any_alpha = false;
+    for y in 0..h {
+        let src = if top_down { y } else { h - 1 - y };
+        let row = &px[src * stride..src * stride + w * step];
+        for x in 0..w {
+            let p = &row[x * step..x * step + step];
+            let o = (y * w + x) * 4;
+            rgba[o] = p[2];
+            rgba[o + 1] = p[1];
+            rgba[o + 2] = p[0];
+            rgba[o + 3] = if step == 4 { p[3] } else { 255 };
+            any_alpha |= step == 4 && p[3] != 0;
+        }
+    }
+    // Most 32-bit DIBs leave alpha at zero: treat them as opaque.
+    if step == 4 && !any_alpha {
+        for a in rgba.iter_mut().skip(3).step_by(4) {
+            *a = 255;
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().ok()?;
+        wr.write_image_data(&rgba).ok()?;
+    }
+    Some(out)
+}
+
+/// PNG to RGBA8 (width, height, pixels).
+fn png_to_rgba(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    dec.set_transformations(png::Transformations::normalize_to_color8());
+    let mut r = dec.read_info().ok()?;
+    let (w, h) = (r.info().width, r.info().height);
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return None;
+    }
+    let mut buf = vec![0u8; r.output_buffer_size()?];
+    let info = r.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    Some((w, h, rgba))
+}
+
+/// Place `bytes` in a new global block and on the clipboard as `format`.
+///
+/// # Safety
+/// The clipboard must be open (and emptied) by this thread.
+unsafe fn set_global(format: u32, bytes: &[u8]) {
+    // SAFETY: ownership passes to the system when SetClipboardData succeeds.
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+        if h.is_null() {
+            return;
+        }
+        let p = GlobalLock(h) as *mut u8;
+        if p.is_null() {
+            GlobalFree(h);
+            return;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        GlobalUnlock(h);
+        if SetClipboardData(format, h).is_null() {
+            GlobalFree(h);
+        }
+    }
+}
+
+unsafe fn write_image(hwnd: HWND, png_bytes: &[u8]) {
+    let Some((w, h, rgba)) = png_to_rgba(png_bytes) else {
+        return;
+    };
+    // CF_DIB: BITMAPINFOHEADER + bottom-up BGRA rows.
+    let mut dib = Vec::with_capacity(40 + rgba.len());
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&(w as i32).to_le_bytes());
+    dib.extend_from_slice(&(h as i32).to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dib.extend_from_slice(&(w * h * 4).to_le_bytes());
+    dib.extend_from_slice(&[0u8; 16]); // resolution, colours
+    let row = w as usize * 4;
+    for y in (0..h as usize).rev() {
+        for p in rgba[y * row..(y + 1) * row].as_chunks::<4>().0 {
+            dib.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        }
+    }
+    // SAFETY: standard clipboard protocol.
+    unsafe {
+        if !open_clipboard(hwnd) {
+            return;
+        }
+        EmptyClipboard();
+        // PNG first: browsers and editors prefer it (keeps transparency).
+        set_global(registered_format("PNG"), png_bytes);
+        set_global(CF_DIB, &dib);
+        CloseClipboard();
+    }
+}
+
+unsafe fn write_files(hwnd: HWND, files: &[std::path::PathBuf]) {
+    // DROPFILES header, then NUL-terminated wide paths, then a final NUL.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles: offset of the list
+    bytes.extend_from_slice(&[0u8; 8]); // pt
+    bytes.extend_from_slice(&0i32.to_le_bytes()); // fNC
+    bytes.extend_from_slice(&1i32.to_le_bytes()); // fWide
+    for f in files {
+        for u in f.as_os_str().to_string_lossy().encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]);
+    }
+    bytes.extend_from_slice(&[0, 0]);
+    // SAFETY: standard clipboard protocol.
+    unsafe {
+        if !open_clipboard(hwnd) {
+            return;
+        }
+        EmptyClipboard();
+        set_global(CF_HDROP, &bytes);
+        // Paste copies (DROPEFFECT_COPY), it does not move.
+        set_global(
+            registered_format("Preferred DropEffect"),
+            &1u32.to_le_bytes(),
+        );
+        CloseClipboard();
+    }
 }
 
 unsafe fn read_text(hwnd: HWND) -> Option<String> {

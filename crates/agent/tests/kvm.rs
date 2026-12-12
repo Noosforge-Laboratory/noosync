@@ -376,6 +376,74 @@ async fn clipboard_syncs_both_ways_without_echo() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copied_images_and_files_reach_the_other_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = start(&dir.path().join("a"), laptop()).await;
+    let b = start(&dir.path().join("b"), laptop()).await;
+    pair(&a, &b).await;
+    b.grant(&a, &["TRANSFER", "INPUT", "CLIPBOARD"]).await;
+    a.grant(&b, &["TRANSFER", "CLIPBOARD"]).await;
+    a.kvm_configure(Some(true), Some((&b, Edge::Right))).await;
+    let _cap = armed(&a, Edge::Right).await;
+    a.wait_kvm("link ready", |k| {
+        k.neighbors.first().is_some_and(|n| n.ready)
+    })
+    .await;
+    let mut ca = MockOs::take(&a.os.clipboard).await;
+    let mut cb = MockOs::take(&b.os.clipboard).await;
+
+    // An image: the PNG bytes arrive unchanged.
+    let png = [&b"\x89PNG\r\n\x1a\n"[..], &[7u8; 100]].concat();
+    ca.1.send(ClipboardEvent::ChangedImage(png.clone()))
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut cb.0).await, ClipboardCmd::SetImage(png.clone()));
+    cb.1.send(ClipboardEvent::ChangedImage(png)).await.unwrap();
+
+    // Files: copied on A, delivered to B's cache, then put on B's
+    // clipboard; no transfer prompt even though auto-accept is off.
+    let src = dir.path().join("copied");
+    std::fs::create_dir_all(src.join("folder")).unwrap();
+    std::fs::write(src.join("report.txt"), b"hello files").unwrap();
+    std::fs::write(src.join("folder/inner.bin"), vec![3u8; 70_000]).unwrap();
+    ca.1.send(ClipboardEvent::ChangedFiles(vec![
+        src.join("report.txt"),
+        src.join("folder"),
+    ]))
+    .await
+    .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(20), cb.0.recv())
+        .await
+        .expect("files placed on B's clipboard")
+        .unwrap();
+    let ClipboardCmd::SetFiles(files) = got else {
+        panic!("expected files, got {got:?}")
+    };
+    assert_eq!(files.len(), 2);
+    let report = files.iter().find(|p| p.ends_with("report.txt")).unwrap();
+    assert_eq!(std::fs::read(report).unwrap(), b"hello files");
+    let folder = files.iter().find(|p| p.ends_with("folder")).unwrap();
+    assert_eq!(
+        std::fs::read(folder.join("inner.bin")).unwrap().len(),
+        70_000
+    );
+    assert!(
+        report.starts_with(dir.path().join("b")),
+        "kept in B's own data"
+    );
+    // B reports its new clipboard (the delivered copies): no echo to A.
+    cb.1.send(ClipboardEvent::ChangedFiles(files))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), ca.0.recv())
+            .await
+            .is_err(),
+        "copied files bounced back"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clipboard_is_not_sent_without_permission() {
     let dir = tempfile::tempdir().unwrap();
     let a = start(&dir.path().join("a"), laptop()).await;

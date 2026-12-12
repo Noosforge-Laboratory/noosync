@@ -104,6 +104,10 @@ pub struct KvmConfig {
     pub clipboard: bool,
     /// Largest clipboard text sent or accepted, in bytes.
     pub clipboard_max_bytes: usize,
+    /// Largest image copied between devices.
+    pub clipboard_image_max_bytes: usize,
+    /// Largest set of copied files sent ahead to the other devices.
+    pub clipboard_files_max_bytes: u64,
     /// Pointer speed on other devices, as a multiple of the local motion.
     pub pointer_speed: f32,
     /// Scroll amount on other devices, as a multiple of the local wheel.
@@ -136,6 +140,8 @@ impl Default for KvmConfig {
             neighbors: Vec::new(),
             clipboard: true,
             clipboard_max_bytes: 1024 * 1024,
+            clipboard_image_max_bytes: 12 * 1024 * 1024,
+            clipboard_files_max_bytes: 2 * 1024 * 1024 * 1024,
             pointer_speed: 1.0,
             scroll_speed: 1.0,
             invert_scroll: false,
@@ -146,6 +152,9 @@ impl Default for KvmConfig {
 impl KvmConfig {
     pub fn sanitized(mut self) -> Self {
         self.clipboard_max_bytes = self.clipboard_max_bytes.clamp(1024, 16 * 1024 * 1024);
+        self.clipboard_image_max_bytes = self
+            .clipboard_image_max_bytes
+            .clamp(64 * 1024, 15 * 1024 * 1024);
         let finite =
             |v: f32, d: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
         self.pointer_speed = finite(self.pointer_speed, 1.0, 0.1, 10.0);

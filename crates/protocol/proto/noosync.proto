@@ -30,6 +30,7 @@ message Envelope {
     InputKeepalive input_keepalive = 55;
     InputAck input_ack = 56;
     ClipboardText clipboard_text = 57;
+    ClipboardImage clipboard_image = 58;
     RemoteOpen remote_open = 60;
     RemoteAccept remote_accept = 61;
     VideoFrame video_frame = 62;
@@ -96,6 +97,9 @@ message TransferOffer {
   DeviceInfo sender = 2;
   repeated ManifestEntry entries = 3;
   uint64 total_bytes = 4;
+  // "" = files for the user (Downloads); "clipboard" = files copied on the
+  // sender, delivered to a cache and placed on the receiver's clipboard.
+  string purpose = 5;
 }
 
 message FileResume {
@@ -266,6 +270,12 @@ message InputKeepalive {}
 
 message ClipboardText {
   string text = 1;
+}
+
+// A copied image, PNG encoded. Copied files travel as a transfer with
+// purpose "clipboard" instead.
+message ClipboardImage {
+  bytes png = 1;
 }
 
 // ------------------------------------------------------------ remote desktop

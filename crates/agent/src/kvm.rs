@@ -69,15 +69,49 @@ pub(crate) struct Injector {
 struct ClipHub {
     cmd: Mutex<Option<mpsc::Sender<ClipboardCmd>>>,
     /// Local clipboard changes, fanned out to every link.
-    out: broadcast::Sender<Arc<str>>,
-    /// Hash of the text last applied from a peer (loop prevention).
+    out: broadcast::Sender<Arc<ClipItem>>,
+    /// Hash of the content last applied from a peer (loop prevention).
     last_applied: Mutex<Option<u64>>,
 }
 
-fn text_hash(s: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+/// What was copied.
+#[derive(Debug)]
+enum ClipItem {
+    Text(String),
+    /// PNG bytes.
+    Image(Vec<u8>),
+    Files(Vec<std::path::PathBuf>),
+}
+
+impl ClipItem {
+    /// Same content gives the same value on one machine. Files compare by
+    /// name and size, so the copies delivered here match what was sent.
+    fn fingerprint(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match self {
+            Self::Text(t) => (0u8, t).hash(&mut h),
+            Self::Image(b) => (1u8, b).hash(&mut h),
+            Self::Files(paths) => {
+                let mut v: Vec<(String, u64)> = paths
+                    .iter()
+                    .map(|p| {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let size = std::fs::metadata(p)
+                            .ok()
+                            .filter(|m| m.is_file())
+                            .map_or(0, |m| m.len());
+                        (name, size)
+                    })
+                    .collect();
+                v.sort();
+                (2u8, v).hash(&mut h);
+            }
+        }
+        h.finish()
+    }
 }
 
 impl KvmState {
@@ -385,21 +419,46 @@ fn ensure_clipboard(inner: &Arc<Inner>) {
         }
     };
     *cmd = Some(handle.cmd);
+    clean_clipboard_cache(inner);
     let mut events = handle.events;
     let inner = inner.clone();
     tokio::spawn(async move {
         while let Some(ev) = events.recv().await {
             match ev {
-                ClipboardEvent::Changed(text) => {
-                    let max = inner.cfg().kvm.clipboard_max_bytes;
+                ClipboardEvent::Changed(_)
+                | ClipboardEvent::ChangedImage(_)
+                | ClipboardEvent::ChangedFiles(_) => {
+                    let cfg = inner.cfg().kvm;
+                    let item = match ev {
+                        ClipboardEvent::Changed(t) if t.len() <= cfg.clipboard_max_bytes => {
+                            ClipItem::Text(t)
+                        }
+                        ClipboardEvent::ChangedImage(b)
+                            if b.len() <= cfg.clipboard_image_max_bytes =>
+                        {
+                            ClipItem::Image(b)
+                        }
+                        ClipboardEvent::ChangedFiles(f) if !f.is_empty() => ClipItem::Files(f),
+                        _ => continue,
+                    };
+                    let fp = if matches!(item, ClipItem::Files(_)) {
+                        let item = Arc::new(item);
+                        let it = item.clone();
+                        let fp = tokio::task::spawn_blocking(move || it.fingerprint())
+                            .await
+                            .unwrap_or(0);
+                        (fp, item)
+                    } else {
+                        (item.fingerprint(), Arc::new(item))
+                    };
                     let applied = *inner
                         .kvm
                         .clip
                         .last_applied
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if text.len() <= max && applied != Some(text_hash(&text)) {
-                        let _ = inner.kvm.clip.out.send(Arc::from(text));
+                    if applied != Some(fp.0) {
+                        let _ = inner.kvm.clip.out.send(fp.1);
                     }
                 }
                 ClipboardEvent::PermissionPending => {
@@ -444,8 +503,14 @@ fn clipboard_allowed(inner: &Inner, peer: DeviceId) -> bool {
         )
 }
 
-fn apply_remote_clipboard(inner: &Inner, peer: DeviceId, text: String) {
-    if text.len() > inner.cfg().kvm.clipboard_max_bytes || !clipboard_allowed(inner, peer) {
+fn apply_remote_clipboard(inner: &Inner, peer: DeviceId, item: ClipItem) {
+    let cfg = inner.cfg().kvm;
+    let fits = match &item {
+        ClipItem::Text(t) => t.len() <= cfg.clipboard_max_bytes,
+        ClipItem::Image(b) => b.len() <= cfg.clipboard_image_max_bytes && b.starts_with(b"\x89PNG"),
+        ClipItem::Files(f) => !f.is_empty(),
+    };
+    if !fits || !clipboard_allowed(inner, peer) {
         return;
     }
     *inner
@@ -453,7 +518,7 @@ fn apply_remote_clipboard(inner: &Inner, peer: DeviceId, text: String) {
         .clip
         .last_applied
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(text_hash(&text));
+        .unwrap_or_else(|e| e.into_inner()) = Some(item.fingerprint());
     if let Some(cmd) = inner
         .kvm
         .clip
@@ -462,7 +527,43 @@ fn apply_remote_clipboard(inner: &Inner, peer: DeviceId, text: String) {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
     {
-        let _ = cmd.try_send(ClipboardCmd::SetText(text));
+        let cmd_item = match item {
+            ClipItem::Text(t) => ClipboardCmd::SetText(t),
+            ClipItem::Image(b) => ClipboardCmd::SetImage(b),
+            ClipItem::Files(f) => ClipboardCmd::SetFiles(f),
+        };
+        let _ = cmd.try_send(cmd_item);
+    }
+}
+
+/// Files copied on `peer` arrived here (a "clipboard" transfer): offer them
+/// on the local clipboard, so Paste in the file manager gives them.
+pub(crate) fn apply_remote_files(inner: &Inner, peer: DeviceId, files: Vec<std::path::PathBuf>) {
+    tracing::info!(
+        count = files.len(),
+        "copied files arrived; placing them on the clipboard"
+    );
+    apply_remote_clipboard(inner, peer, ClipItem::Files(files));
+}
+
+/// Remove delivered copies older than a day.
+fn clean_clipboard_cache(inner: &Inner) {
+    let dir = inner.paths.data_dir.join("clipboard");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for e in rd.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > day);
+        // Only plain directories named by transfer id (no symlinks).
+        if old && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
     }
 }
 
@@ -487,10 +588,25 @@ async fn run_link(
                     Some(env) => env,
                     None => break,
                 },
-                text = clip.recv() => match text {
-                    Ok(text) if clipboard_allowed(&inner, peer) => {
-                        pb::Envelope::new(Body::ClipboardText(pb::ClipboardText { text: text.to_string() }))
-                    }
+                item = clip.recv() => match item {
+                    Ok(item) if clipboard_allowed(&inner, peer) => match &*item {
+                        ClipItem::Text(t) => pb::Envelope::new(Body::ClipboardText(pb::ClipboardText { text: t.clone() })),
+                        ClipItem::Image(b) => pb::Envelope::new(Body::ClipboardImage(pb::ClipboardImage { png: b.clone() })),
+                        ClipItem::Files(files) => {
+                            // Sent ahead as a transfer, so Paste there is instant.
+                            let (inner, files) = (inner.clone(), files.clone());
+                            let max = inner.cfg().kvm.clipboard_files_max_bytes;
+                            tokio::spawn(async move {
+                                if !matches!(inner.trust.authorize(peer, Capability::Transfer), Ok(Ok(_))) {
+                                    return;
+                                }
+                                if let Err(e) = crate::transfers::start_send_purpose(&inner, peer, files, "clipboard", max).await {
+                                    tracing::info!("copied files not sent: {e}");
+                                }
+                            });
+                            continue;
+                        }
+                    },
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
@@ -504,7 +620,12 @@ async fn run_link(
     let reader = async {
         while let Ok(env) = read_envelope(&mut recv).await {
             match env.body {
-                Some(Body::ClipboardText(c)) => apply_remote_clipboard(&inner, peer, c.text),
+                Some(Body::ClipboardText(c)) => {
+                    apply_remote_clipboard(&inner, peer, ClipItem::Text(c.text))
+                }
+                Some(Body::ClipboardImage(c)) => {
+                    apply_remote_clipboard(&inner, peer, ClipItem::Image(c.png))
+                }
                 Some(body) => {
                     if inbound.send(body).await.is_err() {
                         break;

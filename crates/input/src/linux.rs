@@ -42,6 +42,97 @@ use crate::keymap;
 use crate::layout::{Desktop, Edge, Rect};
 
 const TEXT_MIME: &str = "text/plain;charset=utf-8";
+const PNG_MIME: &str = "image/png";
+/// What Nautilus (and other GNOME apps) put on the clipboard for copied files.
+const GNOME_FILES_MIME: &str = "x-special/gnome-copied-files";
+const URI_LIST_MIME: &str = "text/uri-list";
+
+/// MIME types offered for a clipboard content.
+fn offer_mimes(cmd: &ClipboardCmd) -> &'static [&'static str] {
+    match cmd {
+        ClipboardCmd::SetText(_) => &[TEXT_MIME, "text/plain", "UTF8_STRING"],
+        ClipboardCmd::SetImage(_) => &[PNG_MIME],
+        ClipboardCmd::SetFiles(_) => &[GNOME_FILES_MIME, URI_LIST_MIME, TEXT_MIME, "text/plain"],
+    }
+}
+
+/// The bytes of a clipboard content in the requested MIME type.
+fn offer_bytes(cmd: &ClipboardCmd, mime: &str) -> Vec<u8> {
+    match cmd {
+        ClipboardCmd::SetText(t) => t.as_bytes().to_vec(),
+        ClipboardCmd::SetImage(b) => b.clone(),
+        ClipboardCmd::SetFiles(files) => {
+            let uris: Vec<String> = files.iter().map(|p| file_uri(p)).collect();
+            match mime {
+                GNOME_FILES_MIME => format!("copy\n{}", uris.join("\n")).into_bytes(),
+                URI_LIST_MIME => format!("{}\r\n", uris.join("\r\n")).into_bytes(),
+                // Plain text: the paths, one per line.
+                _ => files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into_bytes(),
+            }
+        }
+    }
+}
+
+/// `file://` URI of an absolute path, percent-encoding what URIs require.
+fn file_uri(p: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    for &b in p.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Local files from a uri-list or gnome-copied-files text (`file://` only;
+/// other schemes and relative paths are ignored).
+fn parse_file_uris(text: &str) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    text.lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("file://"))
+        .filter_map(|rest| {
+            // Optional host part: "file://localhost/..." or "file:///...".
+            let path = rest.strip_prefix("localhost").unwrap_or(rest);
+            if !path.starts_with('/') {
+                return None;
+            }
+            let bytes = path.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%'
+                    && let Some(h) = bytes.get(i + 1..i + 3)
+                    && let Ok(v) = u8::from_str_radix(std::str::from_utf8(h).ok()?, 16)
+                {
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            if out.contains(&0) {
+                return None;
+            }
+            Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+        })
+        .filter(|p| {
+            p.is_absolute()
+                && !p
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+        })
+        .collect()
+}
 const MAX_CLIPBOARD: usize = 16 * 1024 * 1024;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -400,7 +491,7 @@ enum ActorMsg {
 
 enum Work {
     Inject(Vec<InputEvent>),
-    SetText(String),
+    SetClip(ClipboardCmd),
     InjectDetached,
     ClipboardDetached,
 }
@@ -482,8 +573,8 @@ async fn session_actor(mut inbox: mpsc::Receiver<ActorMsg>, token_file: PathBuf)
             ActorMsg::AttachClipboard(mut rx, ev) => {
                 *clip = Some(ev);
                 tokio::task::spawn_local(async move {
-                    while let Some(ClipboardCmd::SetText(t)) = rx.recv().await {
-                        if tx.send(Work::SetText(t)).await.is_err() {
+                    while let Some(cmd) = rx.recv().await {
+                        if tx.send(Work::SetClip(cmd)).await.is_err() {
                             return;
                         }
                     }
@@ -609,7 +700,8 @@ async fn run_session(
         _ => None,
     };
     let mut closed = Box::pin(session.receive_closed().await?);
-    let current_text: Arc<Mutex<String>> = Arc::default();
+    let current: Arc<Mutex<ClipboardCmd>> =
+        Arc::new(Mutex::new(ClipboardCmd::SetText(String::new())));
 
     loop {
         tokio::select! {
@@ -626,14 +718,12 @@ async fn run_session(
                         inject_events(&rd, &session, &evs).await?;
                     }
                 }
-                Some(Work::SetText(text)) => {
+                Some(Work::SetClip(cmd)) => {
                     if let Some(cb) = cb.as_ref().filter(|_| clipboard_ok) {
-                        *current_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
-                        cb.set_selection(
-                            &session,
-                            SetSelectionOptions::default().set_mime_types(&[TEXT_MIME, "text/plain", "UTF8_STRING"]),
-                        )
-                        .await?;
+                        let mimes = offer_mimes(&cmd);
+                        *current.lock().unwrap_or_else(|e| e.into_inner()) = cmd;
+                        cb.set_selection(&session, SetSelectionOptions::default().set_mime_types(mimes))
+                            .await?;
                     }
                 }
                 Some(Work::InjectDetached) => *inject = None,
@@ -649,7 +739,19 @@ async fn run_session(
                     tracing::debug!(cb = cb.is_some(), clip = clip.is_some(), "clipboard change ignored: not attached");
                     continue;
                 };
-                let fd = cb.selection_read(&session, TEXT_MIME).await;
+                // Files copied in the file manager, else an image, else text.
+                let mimes = info.mime_types();
+                let has = |m: &str| mimes.iter().any(|x| x == m);
+                let (mime, kind) = if has(GNOME_FILES_MIME) {
+                    (GNOME_FILES_MIME, 2)
+                } else if has(URI_LIST_MIME) && !has(TEXT_MIME) {
+                    (URI_LIST_MIME, 2)
+                } else if has(PNG_MIME) {
+                    (PNG_MIME, 1)
+                } else {
+                    (TEXT_MIME, 0)
+                };
+                let fd = cb.selection_read(&session, mime).await;
                 if let Err(e) = &fd {
                     tracing::debug!("clipboard read failed: {e}");
                 }
@@ -661,19 +763,28 @@ async fn run_session(
                     if !matches!(got, Ok(Ok(Ok(_)))) {
                         tracing::debug!("clipboard read failed: {got:?}");
                     }
-                    if let Ok(Ok(Ok(buf))) = got
-                        && let Ok(text) = String::from_utf8(buf) {
-                            let _ = c.try_send(ClipboardEvent::Changed(text));
+                    if let Ok(Ok(Ok(buf))) = got {
+                        let ev = match kind {
+                            2 => {
+                                let files = parse_file_uris(&String::from_utf8_lossy(&buf));
+                                (!files.is_empty()).then_some(ClipboardEvent::ChangedFiles(files))
+                            }
+                            1 => Some(ClipboardEvent::ChangedImage(buf)),
+                            _ => String::from_utf8(buf).ok().map(ClipboardEvent::Changed),
+                        };
+                        if let Some(ev) = ev {
+                            let _ = c.try_send(ev);
                         }
+                    }
                 }
             }
             t = async { transfers.as_mut()?.next().await }, if transfers.is_some() => {
-                let Some((_, _mime, serial)) = t else { transfers = None; continue };
+                let Some((_, mime, serial)) = t else { transfers = None; continue };
                 let Some(cb) = cb.as_ref() else { continue };
-                let data = current_text.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let data = offer_bytes(&current.lock().unwrap_or_else(|e| e.into_inner()), &mime);
                 let ok = match cb.selection_write(&session, serial).await {
                     Ok(fd) => tokio::task::spawn_blocking(move || {
-                        std::fs::File::from(std::os::fd::OwnedFd::from(fd)).write_all(data.as_bytes())
+                        std::fs::File::from(std::os::fd::OwnedFd::from(fd)).write_all(&data)
                     })
                     .await
                     .is_ok_and(|r| r.is_ok()),
@@ -1008,4 +1119,29 @@ async fn inject_events(
         i += 1;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+
+    #[test]
+    fn file_uris_round_trip() {
+        let files = vec![
+            PathBuf::from("/home/a/Ảnh chụp 1.png"),
+            PathBuf::from("/tmp/x%y"),
+        ];
+        let cmd = ClipboardCmd::SetFiles(files.clone());
+        let gnome = String::from_utf8(offer_bytes(&cmd, GNOME_FILES_MIME)).unwrap();
+        assert!(gnome.starts_with("copy\nfile:///home/a/"));
+        assert_eq!(parse_file_uris(&gnome), files);
+        let list = String::from_utf8(offer_bytes(&cmd, URI_LIST_MIME)).unwrap();
+        assert_eq!(parse_file_uris(&list), files);
+    }
+
+    #[test]
+    fn only_local_absolute_files_are_accepted() {
+        let t = "https://example.com/a\nfile://other-host/etc/x\nfile:///a/../etc/passwd\nfile:///ok%00\nfile://localhost/fine";
+        assert_eq!(parse_file_uris(t), vec![PathBuf::from("/fine")]);
+    }
 }
