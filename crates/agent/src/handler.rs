@@ -124,6 +124,22 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             ResponseData::Done
         }
         Request::KvmStatus => ResponseData::Kvm(inner.kvm_info()),
+        Request::SendLink {
+            device_id,
+            url,
+            title,
+        } => {
+            let id = parse_id(&device_id)?;
+            crate::links::send(inner, id, &url, title).await?;
+            ResponseData::Done
+        }
+        Request::Links => ResponseData::Links {
+            links: inner.links.list(),
+        },
+        Request::DismissLink { id } => {
+            inner.links.dismiss(&id);
+            ResponseData::Done
+        }
         Request::RemoteStatus => ResponseData::Remote(inner.remote_info()),
         Request::RemoteDecision { request_id, accept } => {
             if !inner.remote.decide(&request_id, accept) {

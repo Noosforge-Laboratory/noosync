@@ -152,7 +152,16 @@ where
                 Ok(d) => ApiResult::Ok(d),
                 Err(e) => ApiResult::Err(e),
             };
-            let _ = rtx.send(ServerMessage::Response { id, result }).await;
+            let mut msg = ServerMessage::Response { id, result };
+            // A reply that cannot be encoded must still answer the request,
+            // or the client waits forever and the writer stops.
+            if let Err(e) = serde_json::to_vec(&msg) {
+                msg = ServerMessage::Response {
+                    id,
+                    result: ApiResult::Err(format!("internal error: reply not encodable: {e}")),
+                };
+            }
+            let _ = rtx.send(msg).await;
             drop(permit);
         });
     };

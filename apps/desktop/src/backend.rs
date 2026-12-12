@@ -26,6 +26,8 @@ pub struct State {
     pub kvm: Option<KvmInfo>,
     pub remote: Option<noosync_ipc::RemoteInfo>,
     pub notices: Vec<Notice>,
+    /// Links other devices offered; shown until opened or dismissed.
+    pub links: Vec<noosync_ipc::LinkInfo>,
     pub busy: bool,
 }
 
@@ -81,6 +83,13 @@ pub enum Command {
     RemoteDecision {
         request_id: String,
         accept: bool,
+    },
+    SendLink {
+        device_id: String,
+        url: String,
+    },
+    DismissLink {
+        id: String,
     },
     RemoteDisconnect(String),
     RemoteConfigure {
@@ -237,7 +246,11 @@ async fn refresh_all(client: &Client, state: &Mutex<State>) -> Result<(), noosyn
     let prompts = client.call(Request::ListPrompts).await?;
     let kvm = client.call(Request::KvmStatus).await?;
     let remote = client.call(Request::RemoteStatus).await?;
+    let links = client.call(Request::Links).await?;
     let mut s = lock(state);
+    if let ResponseData::Links { links: l } = links {
+        s.links = l;
+    }
     if let ResponseData::Remote(r) = remote {
         s.remote = Some(r);
     }
@@ -319,6 +332,12 @@ async fn handle_event(
 ) -> Result<(), noosync_ipc::IpcError> {
     match ev {
         Event::DevicesChanged => refresh_devices(client, state).await?,
+        Event::LinkReceived(l) => {
+            let mut s = lock(state);
+            s.links.retain(|x| x.id != l.id);
+            s.links.insert(0, l);
+            s.links.truncate(20);
+        }
         Event::PairRequested(p) => {
             let mut s = lock(state);
             s.pair_prompts.retain(|x| x.pair_id != p.pair_id);
@@ -441,6 +460,24 @@ async fn run_command(
             client
                 .call(Request::CancelTransfer { transfer_id: id })
                 .await?;
+        }
+        Command::SendLink { device_id, url } => {
+            client
+                .call(Request::SendLink {
+                    device_id,
+                    url,
+                    title: None,
+                })
+                .await?;
+            lock(state).notices.push(Notice {
+                text: "Link sent.".into(),
+                error: false,
+                at: std::time::Instant::now(),
+            });
+        }
+        Command::DismissLink { id } => {
+            lock(state).links.retain(|l| l.id != id);
+            client.call(Request::DismissLink { id }).await?;
         }
         Command::RemoteDecision { request_id, accept } => {
             if let Some(r) = lock(state).remote.as_mut() {

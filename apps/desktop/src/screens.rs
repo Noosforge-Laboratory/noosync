@@ -237,6 +237,13 @@ fn device_card_body(
                     {
                         ui_state.open_viewer = Some((d.device_id.clone(), d.name.clone(), false));
                     }
+                    if ui
+                        .button("Send link…")
+                        .on_hover_text("Offer a web link (e.g. a browser tab) to this device.")
+                        .clicked()
+                    {
+                        ui_state.link_edit = Some((d.device_id.clone(), String::new()));
+                    }
                     if ui.button("Send folder…").clicked() {
                         backend.send(Command::PickAndSend {
                             device_id: d.device_id.clone(),
@@ -266,6 +273,33 @@ fn device_card_body(
                     }));
                 }
             });
+            if let Some((id, text)) = ui_state.link_edit.as_mut()
+                && *id == d.device_id
+            {
+                let mut close = false;
+                ui.horizontal(|ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text("https://…")
+                            .desired_width(360.0),
+                    );
+                    let ok = text.starts_with("http://") || text.starts_with("https://");
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add_enabled(ok, egui::Button::new("Send")).clicked() || (ok && enter) {
+                        backend.send(Command::SendLink {
+                            device_id: d.device_id.clone(),
+                            url: text.trim().to_string(),
+                        });
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+                if close {
+                    ui_state.link_edit = None;
+                }
+            }
         });
         if d.trusted {
             ui.horizontal(|ui| {

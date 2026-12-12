@@ -143,6 +143,7 @@ async fn dispatch_stream(
         }
         Body::InputOpen(open) => crate::kvm::serve_input(inner, peer, send, recv, open).await,
         Body::RemoteOpen(open) => crate::remote::serve_remote(inner, peer, send, recv, open).await,
+        Body::LinkShare(l) => crate::links::receive(inner, peer, send, l).await,
         Body::Ping(p) => {
             write_envelope(
                 &mut send,

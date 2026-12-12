@@ -46,6 +46,8 @@ pub struct UiState {
     pub open_viewer: Option<(String, String, bool)>,
     /// A device being dragged in the layout editor.
     pub layout_drag: Option<crate::layout_editor::LayoutDrag>,
+    /// "Send link" box: device id and the text typed so far.
+    pub link_edit: Option<(String, String)>,
 }
 
 pub struct NoosyncApp {
@@ -216,6 +218,38 @@ impl eframe::App for NoosyncApp {
                             });
                         ui.add_space(8.0);
                     }
+                }
+                // Links other devices sent: shown, never opened on their own.
+                for l in s.links.iter().take(3) {
+                    components::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let what = if l.title.is_empty() { &l.url } else { &l.title };
+                            ui.label(RichText::new(format!("🔗 {} sent a link:", l.name)).strong());
+                            ui.label(what.as_str()).on_hover_text(&l.url);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Dismiss").clicked() {
+                                        self.backend
+                                            .send(Command::DismissLink { id: l.id.clone() });
+                                    }
+                                    if ui.button("Copy").clicked() {
+                                        ui.ctx().copy_text(l.url.clone());
+                                    }
+                                    if ui
+                                        .button("Open")
+                                        .on_hover_text(format!("Open {} in your browser", l.url))
+                                        .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(&l.url));
+                                        self.backend
+                                            .send(Command::DismissLink { id: l.id.clone() });
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
                 }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -436,6 +470,14 @@ impl eframe::App for NoosyncApp {
         }
         for v in &mut self.viewers {
             v.show(&ctx);
+        }
+        for v in &mut self.viewers {
+            if !v.dropped.is_empty() {
+                self.backend.send(Command::Send {
+                    device_id: v.device_id.clone(),
+                    paths: std::mem::take(&mut v.dropped),
+                });
+            }
         }
         self.viewers.retain(|v| v.open);
         self.handle_capture(&ctx);

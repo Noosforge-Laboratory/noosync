@@ -102,6 +102,19 @@ pub enum Request {
     RemoteDisconnect {
         device_id: String,
     },
+    /// Offer a link (http/https) to a paired device.
+    SendLink {
+        device_id: String,
+        url: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    /// Links received from other devices.
+    Links,
+    /// Forget a received link.
+    DismissLink {
+        id: String,
+    },
     /// Change remote desktop settings; `None` fields are left as they are.
     RemoteConfigure {
         #[serde(default)]
@@ -136,6 +149,9 @@ pub struct SettingsUpdate {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseData {
     Done,
+    Links {
+        links: Vec<LinkInfo>,
+    },
     Status(StatusInfo),
     Devices {
         devices: Vec<DeviceEntry>,
@@ -180,6 +196,18 @@ pub struct PointerSettings {
     pub scroll_speed: Option<f32>,
     #[serde(default)]
     pub invert_scroll: Option<bool>,
+}
+
+/// A link received from another device. Never opened automatically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkInfo {
+    pub id: String,
+    pub device_id: String,
+    pub name: String,
+    pub url: String,
+    pub title: String,
+    /// Seconds since the Unix epoch.
+    pub received_at: u64,
 }
 
 /// A monitor in desktop pixels.
@@ -401,6 +429,8 @@ pub struct AuditEntry {
 pub enum Event {
     /// Device list changed (discovery, trust or connection state).
     DevicesChanged,
+    /// Another device offered a link.
+    LinkReceived(LinkInfo),
     PairRequested(PairPrompt),
     PairFinished {
         pair_id: String,
@@ -468,6 +498,17 @@ pub enum ApiResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_replies_serialize() {
+        // Internally tagged enums cannot hold a bare sequence; keep lists in
+        // struct variants.
+        let r = ServerMessage::Response {
+            id: 1,
+            result: ApiResult::Ok(ResponseData::Links { links: Vec::new() }),
+        };
+        assert!(serde_json::to_vec(&r).is_ok());
+    }
 
     #[test]
     fn json_shape_is_stable() {

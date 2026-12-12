@@ -67,6 +67,8 @@ pub struct Viewer {
     buttons_down: HashSet<u32>,
     last_pos: Option<(f32, f32)>,
     pub open: bool,
+    /// Files dropped on this window, to be sent to the device.
+    pub dropped: Vec<std::path::PathBuf>,
 }
 
 fn lock(s: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
@@ -127,6 +129,7 @@ impl Viewer {
             buttons_down: HashSet::new(),
             last_pos: None,
             open: true,
+            dropped: Vec::new(),
         }
     }
 
@@ -155,6 +158,32 @@ impl Viewer {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Files dropped on the remote window go to that device.
+        let (hovering, dropped) = ctx.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        self.dropped.extend(dropped);
+        if hovering {
+            egui::Area::new(egui::Id::unique("viewer-drop"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Drop to send to {}", self.name))
+                                .size(18.0)
+                                .strong(),
+                        );
+                    });
+                });
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             let rel = self.release_all();
             self.send(rel);

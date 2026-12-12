@@ -12,6 +12,7 @@ mod connections;
 mod error;
 mod handler;
 mod kvm;
+mod links;
 mod pairing;
 mod progress;
 mod remote;
@@ -109,6 +110,7 @@ pub(crate) struct Inner {
     pub transfer_state: transfers::TransferState,
     pub kvm: kvm::KvmState,
     pub remote: remote::RemoteState,
+    pub links: links::LinkStore,
     pub progress: progress::ProgressRegistry,
     pub discovery: Mutex<Option<Discovery>>,
     pub started: Instant,
@@ -160,6 +162,7 @@ impl Agent {
             transfer_state: transfers::TransferState::new(max_active),
             kvm: kvm::KvmState::new(input_platform),
             remote: remote::RemoteState::new(screen_platform),
+            links: links::LinkStore::default(),
             progress: progress::ProgressRegistry::default(),
             discovery: Mutex::default(),
             started: Instant::now(),

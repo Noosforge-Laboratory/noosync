@@ -88,6 +88,16 @@ enum Cmd {
     Revoke {
         device: String,
     },
+    /// Offer a web link (e.g. a browser tab) to a paired device. It is shown
+    /// there; it is never opened automatically.
+    Link {
+        device: String,
+        url: String,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Links other devices sent to this one.
+    Links,
     /// Automatically accept transfers from a trusted device.
     AutoAccept {
         device: String,
@@ -422,6 +432,36 @@ async fn run(cli: Cli) -> Result<()> {
                 })
                 .await?;
             println!("Revoked trust for {}.", d.name);
+        }
+        Cmd::Link { device, url, title } => {
+            let d = resolve_device(&client, &device).await?;
+            client
+                .call(Request::SendLink {
+                    device_id: d.device_id,
+                    url,
+                    title,
+                })
+                .await?;
+            println!("Link sent to {}.", d.name);
+        }
+        Cmd::Links => {
+            let ResponseData::Links { links } = client.call(Request::Links).await? else {
+                bail!("unexpected reply")
+            };
+            if json {
+                return print_json(&links);
+            }
+            if links.is_empty() {
+                println!("No links received.");
+            }
+            for l in links {
+                let title = if l.title.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ({})", l.title)
+                };
+                println!("{}  from {:<16} {}{title}", l.id, l.name, l.url);
+            }
         }
         Cmd::AutoAccept { device, state } => {
             let d = resolve_device(&client, &device).await?;

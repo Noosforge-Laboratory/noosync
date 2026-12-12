@@ -26,6 +26,15 @@ released.
 - **Controlling side.** When the pointer hits an edge that has a configured neighbour, capture activates. A virtual cursor then tracks the pointer in the neighbour's coordinates. Pushing past the edge you came from hands control back.
 - **Controlled side.** Only one controller at a time. A `PressedTracker` releases everything on leave, on disconnect, after 1.5 s without a keepalive, and when the permission is removed.
 - **Emergency release.** `Ctrl+Alt+Shift+Esc` on the controlling machine.
+- **Layout.** Each neighbour sits on an edge *zone*: `edge` plus `start..end` (fractions of the desktop's extent along it), so two devices can share one side. On Linux only the zone gets a pointer barrier; on Windows the hook only fires there. Entering maps the zone onto the whole facing edge of the other device, and returning maps back. The Workspace screen draws this computer's real monitors and each neighbour's (learned from its input link); devices are dragged from a tray onto any edge, snapping to corners and halves, and dropped on the tray to remove. CLI: `noosync kvm place <device> left --from 50 --to 100`.
+- **Pointer settings** for other devices: speed and scroll multipliers (0.1–10×) and reversed ("natural") scrolling. CLI: `noosync kvm pointer --speed 1.5 --scroll 2 --invert on`.
+- **Clipboard text** syncs both ways while an input link is up and both sides granted `CLIPBOARD`; granting it on a live link starts sync at once.
+
+## Links ("send this tab")
+`noosync link <device> <url>`, or "Send link…" on a device in the app. The receiver needs to have granted `TRANSFER`. Only `http(s)` URLs without whitespace or control characters, at most 4 KiB, are accepted. The receiver **only shows** the link (app banner with Open / Copy / Dismiss; `noosync links`). Nothing is opened automatically. The newest 50 are kept in memory, and sending and receiving are audited.
+
+## Files
+Files dropped on a paired device's card go to that device; files dropped on a remote-desktop window go to the device shown in it. Transfers always go through the normal transfer path (permission, consent, hashing, resume). Received files are never opened or run.
 
 ## Remote desktop (RustDesk/TeamViewer–style)
 
@@ -62,5 +71,12 @@ host (shares its screen)                          viewer
 - **Linux host capture is not implemented yet.** It needs the ScreenCast portal plus PipeWire, and building that requires `libpipewire-0.3-dev`, `pkg-config` and `clang`. Linux can already *view* and *control* other machines.
 - **Windows capture uses GDI `BitBlt`**, which works everywhere. DXGI Desktop Duplication (GPU copy, dirty regions) is the planned faster path.
 - **The secure desktop cannot be captured or controlled** by a user-level process (UAC prompts, lock screen); the agent would need to run as a service for that.
-- **No audio, file drag-and-drop into the viewer, multi-monitor selection, or hardware encoders yet.**
+- **No audio, multi-monitor selection, or hardware encoders yet.**
 - **The latency shown is measured on the host**: capture → decoded on the viewer → acknowledgement received back at the host. It is an upper bound on the true end-to-end latency, because it includes one extra network trip back.
+
+## Not built yet (requested, with what it would take)
+- **Audio to the other device ("speaker").** Windows WASAPI loopback capture and PipeWire capture on Linux, Opus encoding, and playback on the receiver. A separate stream with its own permission.
+- **Pen tablets (Wacom).** Pressure and tilt need pen injection: `InjectSyntheticPointerInput` (`PT_PEN`) on Windows. libei has no tablet support yet, so a Linux receiver would need a uinput device, which requires root. Today a tablet works like a mouse.
+- **Bluetooth.** Devices are found on the LAN (mDNS) and over Tailscale. Neither Bluetooth discovery nor Bluetooth transport is implemented.
+- **Dragging a file across the screen edge** (as in Synergy on Windows and macOS). This needs OS drag-and-drop source and target integration on both sides (OLE `IDropTarget` and Wayland `wl_data_device`). Today, files are sent by dropping them on the app or on a viewer window.
+- **Copying files through the clipboard** (copy in Explorer, paste in Files). This needs `CF_HDROP` and `text/uri-list` support plus a transfer that starts on paste.
