@@ -38,7 +38,7 @@ pub struct ScreenHandle {
     pub frames: watch::Receiver<Option<Frame>>,
     pub status: watch::Receiver<SourceStatus>,
     stop: Arc<AtomicBool>,
-    area: Arc<std::sync::Mutex<Option<[i32; 4]>>>,
+    area: Arc<std::sync::Mutex<Vec<[i32; 4]>>>,
 }
 
 impl ScreenHandle {
@@ -47,7 +47,7 @@ impl ScreenHandle {
         let (ftx, frames) = watch::channel(None);
         let (stx, status) = watch::channel(SourceStatus::Starting);
         let stop = Arc::new(AtomicBool::new(false));
-        let area = Arc::new(std::sync::Mutex::new(None));
+        let area = Arc::new(std::sync::Mutex::new(Vec::new()));
         (
             Self {
                 frames,
@@ -65,10 +65,11 @@ impl ScreenHandle {
         )
     }
 
-    /// Where the captured picture sits in the desktop's coordinates
-    /// (x, y, width, height), when the source covers one monitor only.
-    pub fn area(&self) -> Option<[i32; 4]> {
-        *self.area.lock().unwrap_or_else(|e| e.into_inner())
+    /// The monitors the picture shows, in desktop coordinates (x, y, width,
+    /// height), when the source knows them (the Linux portal). The picture
+    /// spans their bounding box. Empty: the source shows the whole desktop.
+    pub fn monitors(&self) -> Vec<[i32; 4]> {
+        self.area.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -84,15 +85,15 @@ pub struct Producer {
     status: watch::Sender<SourceStatus>,
     stop: Arc<AtomicBool>,
     seq: u64,
-    area: Arc<std::sync::Mutex<Option<[i32; 4]>>>,
+    area: Arc<std::sync::Mutex<Vec<[i32; 4]>>>,
 }
 
 impl Producer {
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed) || self.frames.is_closed()
     }
-    pub fn set_area(&self, a: [i32; 4]) {
-        *self.area.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+    pub fn set_monitors(&self, m: Vec<[i32; 4]>) {
+        *self.area.lock().unwrap_or_else(|e| e.into_inner()) = m;
     }
     pub fn status(&self, s: SourceStatus) {
         let _ = self.status.send(s);

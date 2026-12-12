@@ -313,9 +313,13 @@ pub async fn serve_remote(
             Some(acc.map_or((m.x, m.y), |(x, y)| (x.min(m.x), y.min(m.y))))
         })
         .map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
-    // A source that shows one monitor (the Linux portal) says where it is.
-    if let Some([x, y, w, h]) = screen.area() {
-        desktop.monitors = vec![noosync_input::Rect { x, y, w, h }];
+    // A source that knows which monitors it shows (the Linux portal) says so.
+    let shown = screen.monitors();
+    if !shown.is_empty() {
+        desktop.monitors = shown
+            .iter()
+            .map(|&[x, y, w, h]| noosync_input::Rect { x, y, w, h })
+            .collect();
     }
     if desktop.monitors.is_empty()
         && let Some(f) = &first

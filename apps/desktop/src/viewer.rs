@@ -35,6 +35,8 @@ struct Accepted {
     note: String,
     /// Host desktop bounds the picture covers: x, y, w, h.
     bounds: (f32, f32, f32, f32),
+    /// The host's monitors inside those bounds.
+    displays: Vec<(f32, f32, f32, f32)>,
 }
 
 #[derive(Default)]
@@ -67,6 +69,8 @@ pub struct Viewer {
     buttons_down: HashSet<u32>,
     last_pos: Option<(f32, f32)>,
     pub open: bool,
+    /// Show one of the host's monitors (index) instead of all of them.
+    focus: Option<usize>,
     /// Files dropped on this window, to be sent to the device.
     pub dropped: Vec<std::path::PathBuf>,
 }
@@ -129,6 +133,7 @@ impl Viewer {
             buttons_down: HashSet::new(),
             last_pos: None,
             open: true,
+            focus: None,
             dropped: Vec::new(),
         }
     }
@@ -191,7 +196,7 @@ impl Viewer {
             self.open = false;
             return;
         }
-        let (status, ended, control, note, bounds, stats, decode_ms, recv_fps, image) = {
+        let (status, ended, control, note, bounds, displays, stats, decode_ms, recv_fps, image) = {
             let mut s = lock(&self.shared);
             (
                 s.status.clone(),
@@ -202,6 +207,10 @@ impl Viewer {
                     .map(|a| a.note.clone())
                     .unwrap_or_default(),
                 s.accepted.as_ref().map(|a| a.bounds),
+                s.accepted
+                    .as_ref()
+                    .map(|a| a.displays.clone())
+                    .unwrap_or_default(),
                 s.stats,
                 s.decode_ms,
                 s.recv_fps,
@@ -251,6 +260,21 @@ impl Viewer {
                     if !note.is_empty() {
                         ui.label(RichText::new(&note).small().color(theme::WARN));
                     }
+                    // Several monitors: show all, or zoom to one.
+                    if displays.len() > 1 {
+                        ui.separator();
+                        if ui.selectable_label(self.focus.is_none(), "All screens").clicked() {
+                            self.focus = None;
+                        }
+                        for i in 0..displays.len() {
+                            if ui
+                                .selectable_label(self.focus == Some(i), format!("Screen {}", i + 1))
+                                .clicked()
+                            {
+                                self.focus = Some(i);
+                            }
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Disconnect").clicked() {
                             let rel = self.release_all();
@@ -285,19 +309,25 @@ impl Viewer {
                     return;
                 };
                 let [tw, th] = tex.resolution();
-                let scale = (avail.width() / tw as f32).min(avail.height() / th as f32);
-                let size = egui::vec2(tw as f32 * scale, th as f32 * scale);
+                // The part of the host desktop to show: all, or one monitor.
+                let view = match (bounds, self.focus.and_then(|i| displays.get(i))) {
+                    (Some(b), Some(&d)) => Some((b, d)),
+                    (Some(b), None) => Some((b, b)),
+                    _ => None,
+                };
+                let uv = view.map_or(
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    |(b, v)| crop_uv(b, v),
+                );
+                let (cw, ch) = (tw as f32 * uv.width(), th as f32 * uv.height());
+                let scale = (avail.width() / cw).min(avail.height() / ch);
+                let size = egui::vec2(cw * scale, ch * scale);
                 let rect = egui::Rect::from_center_size(avail.center(), size);
                 let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                ui.painter().image(
-                    tex.id(),
-                    rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
+                ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
                 if control && self.send_input && ended.is_none() {
-                    if let Some(b) = bounds {
-                        let out = self.collect_input(&ctx, rect, b);
+                    if let Some((_, v)) = view {
+                        let out = self.collect_input(&ctx, rect, v);
                         self.send(out);
                     }
                     if resp.hovered() {
@@ -655,6 +685,11 @@ async fn session(
                         control: a.control,
                         note: a.note,
                         bounds,
+                        displays: a
+                            .displays
+                            .iter()
+                            .map(|d| (d.x as f32, d.y as f32, d.w as f32, d.h as f32))
+                            .collect(),
                     });
                     s.status = "Connected, waiting for the first picture…".into();
                 }
@@ -704,5 +739,34 @@ async fn session(
     tokio::select! {
         () = writer => {}
         () = reader => {}
+    }
+}
+
+/// Texture coordinates of the host rectangle `v` inside the picture that
+/// covers `b` (both x, y, w, h in host desktop coordinates).
+fn crop_uv(b: (f32, f32, f32, f32), v: (f32, f32, f32, f32)) -> egui::Rect {
+    let (bx, by, bw, bh) = b;
+    let (vx, vy, vw, vh) = v;
+    if bw <= 0.0 || bh <= 0.0 {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let x0 = ((vx - bx) / bw).clamp(0.0, 1.0);
+    let y0 = ((vy - by) / bh).clamp(0.0, 1.0);
+    let x1 = ((vx + vw - bx) / bw).clamp(x0 + 0.01, 1.0);
+    let y1 = ((vy + vh - by) / bh).clamp(y0 + 0.01, 1.0);
+    egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::crop_uv;
+
+    #[test]
+    fn right_monitor_is_the_right_half() {
+        let uv = crop_uv((0.0, 0.0, 3840.0, 1080.0), (1920.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(
+            (uv.min.x, uv.max.x, uv.min.y, uv.max.y),
+            (0.5, 1.0, 0.0, 1.0)
+        );
     }
 }
