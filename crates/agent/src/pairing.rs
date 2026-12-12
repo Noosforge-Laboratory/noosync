@@ -147,42 +147,101 @@ fn finish(inner: &Inner, pair_id: &str, peer: DeviceId, result: Result<String, S
 fn conclude(
     inner: &Inner,
     conn: &PeerConnection,
-    local: bool,
     remote: &pb::PairDecision,
 ) -> Result<String, String> {
     let peer = conn.peer_id();
     let name = clean_name(remote.device.as_ref().map_or("", |d| d.name.as_str()));
-    match (local, remote.accepted) {
-        (true, true) => {
-            inner
-                .trust
-                .add_paired(peer, &name, CapabilitySet::default_after_pairing())
-                .map_err(|e| e.to_string())?;
-            // Remember where the peer can be reached. QUIC uses one socket for
-            // both directions, so the remote port is the peer's listening port.
-            let _ = inner
-                .trust
-                .touch(peer, Some(&conn.remote_addr().to_string()));
-            Ok(name)
+    inner
+        .trust
+        .add_paired(peer, &name, CapabilitySet::default_after_pairing())
+        .map_err(|e| e.to_string())?;
+    // Remember where the peer can be reached. QUIC uses one socket for
+    // both directions, so the remote port is the peer's listening port.
+    let _ = inner
+        .trust
+        .touch(peer, Some(&conn.remote_addr().to_string()));
+    Ok(name)
+}
+
+async fn send_decision(inner: &Inner, send: &mut SendStream, accepted: bool) -> Result<(), String> {
+    write_envelope(
+        send,
+        &pb::Envelope::new(Body::PairDecision(pb::PairDecision {
+            accepted,
+            device: Some(inner.local_info()),
+            reason: String::new(),
+        })),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let _ = send.finish();
+    Ok(())
+}
+
+/// Wait for both the local user's decision and the peer's message. Whichever
+/// arrives first is honoured: a rejection (or error) from the peer withdraws
+/// the local prompt immediately.
+async fn negotiate(
+    inner: &Inner,
+    conn: &PeerConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    pair_id: &str,
+    local_rx: oneshot::Receiver<bool>,
+) -> Result<String, String> {
+    let remote_fut = read_decision(&mut recv);
+    tokio::pin!(remote_fut);
+    let local_fut = wait_decision(local_rx);
+    tokio::pin!(local_fut);
+    let remote = tokio::select! {
+        local = &mut local_fut => {
+            inner.pairing.remove(pair_id);
+            send_decision(inner, &mut send, local).await?;
+            if !local {
+                return Err("pairing rejected on this device".into());
+            }
+            remote_fut.await.map_err(|e| e.to_string())?
         }
-        (false, _) => Err("pairing rejected on this device".into()),
-        (true, false) => Err(if remote.reason.is_empty() {
-            "pairing rejected on the other device".into()
-        } else {
-            format!("rejected by the other device: {}", remote.reason)
-        }),
+        remote = &mut remote_fut => {
+            match remote {
+                Ok(d) if d.accepted => {
+                    let local = local_fut.await;
+                    inner.pairing.remove(pair_id);
+                    send_decision(inner, &mut send, local).await?;
+                    if !local {
+                        return Err("pairing rejected on this device".into());
+                    }
+                    d
+                }
+                other => {
+                    inner.pairing.remove(pair_id);
+                    let _ = send_decision(inner, &mut send, false).await;
+                    return Err(match other {
+                        Ok(d) if !d.reason.is_empty() => format!("rejected by the other device: {}", d.reason),
+                        Ok(_) => "pairing rejected on the other device".into(),
+                        Err(e) => e.to_string(),
+                    });
+                }
+            }
+        }
+    };
+    if !remote.accepted {
+        return Err("pairing rejected on the other device".into());
     }
+    conclude(inner, conn, &remote)
 }
 
 /// Initiator side. Returns as soon as the code is known; completes in the background.
 pub async fn initiate(inner: &Arc<Inner>, conn: PeerConnection) -> Result<PairPrompt, AgentError> {
     let peer = conn.peer_id();
-    let code = conn.pairing_code()?;
-    let (mut send, mut recv) = conn.open_bi().await?;
+    let nonce = noosync_core::util::random_bytes::<16>()?;
+    let code = conn.pairing_code(&nonce)?;
+    let (mut send, recv) = conn.open_bi().await?;
     write_envelope(
         &mut send,
         &pb::Envelope::new(Body::PairRequest(pb::PairRequest {
             device: Some(inner.local_info()),
+            nonce: nonce.to_vec(),
         })),
     )
     .await?;
@@ -199,27 +258,7 @@ pub async fn initiate(inner: &Arc<Inner>, conn: PeerConnection) -> Result<PairPr
     let inner2 = inner.clone();
     let pair_id = prompt.pair_id.clone();
     tokio::spawn(async move {
-        let local = wait_decision(rx).await;
-        inner2.pairing.remove(&pair_id);
-        let result = async {
-            write_envelope(
-                &mut send,
-                &pb::Envelope::new(Body::PairDecision(pb::PairDecision {
-                    accepted: local,
-                    device: Some(inner2.local_info()),
-                    reason: String::new(),
-                })),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let _ = send.finish();
-            if !local {
-                return Err("pairing rejected on this device".to_string());
-            }
-            let remote = read_decision(&mut recv).await.map_err(|e| e.to_string())?;
-            conclude(&inner2, &conn, local, &remote)
-        }
-        .await;
+        let result = negotiate(&inner2, &conn, send, recv, &pair_id, rx).await;
         finish(&inner2, &pair_id, peer, result);
     });
     Ok(prompt)
@@ -248,10 +287,19 @@ pub async fn respond(
     inner: Arc<Inner>,
     conn: PeerConnection,
     mut send: SendStream,
-    mut recv: RecvStream,
+    recv: RecvStream,
     req: pb::PairRequest,
 ) -> Result<(), AgentError> {
     let peer = conn.peer_id();
+    if req.nonce.len() != 16 {
+        write_envelope(
+            &mut send,
+            &pb::Envelope::error(pb::ErrorCode::BadRequest, "pairing nonce missing"),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
     if !inner.pairing.admit(peer) {
         inner.trust.audit(Some(peer), "pairing_rate_limited", "")?;
         write_envelope(
@@ -266,7 +314,7 @@ pub async fn respond(
         pair_id: noosync_core::util::random_id()?,
         device_id: peer.to_string(),
         device_name: clean_name(req.device.as_ref().map_or("", |d| d.name.as_str())),
-        code: conn.pairing_code()?,
+        code: conn.pairing_code(&req.nonce)?,
         initiated_locally: false,
         remote_addr: conn.remote_addr().to_string(),
     };
@@ -275,31 +323,7 @@ pub async fn respond(
         .audit(Some(peer), "pairing_requested", &prompt.remote_addr)?;
     let rx = inner.pairing.insert(prompt.clone());
     inner.emit(Event::PairRequested(prompt.clone()));
-    // Give up early if the initiator goes away.
-    let local = tokio::select! {
-        d = wait_decision(rx) => d,
-        _ = conn.closed() => false,
-    };
-    inner.pairing.remove(&prompt.pair_id);
-    let result = async {
-        write_envelope(
-            &mut send,
-            &pb::Envelope::new(Body::PairDecision(pb::PairDecision {
-                accepted: local,
-                device: Some(inner.local_info()),
-                reason: String::new(),
-            })),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        let _ = send.finish();
-        if !local {
-            return Err("pairing rejected on this device".to_string());
-        }
-        let remote = read_decision(&mut recv).await.map_err(|e| e.to_string())?;
-        conclude(&inner, &conn, local, &remote)
-    }
-    .await;
+    let result = negotiate(&inner, &conn, send, recv, &prompt.pair_id, rx).await;
     finish(&inner, &prompt.pair_id, peer, result);
     Ok(())
 }

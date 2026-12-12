@@ -192,6 +192,19 @@ impl Listener {
         &self.path
     }
 
+    /// Identity of the socket file this listener created (Unix), used to
+    /// avoid deleting a socket that belongs to another agent instance.
+    #[cfg(unix)]
+    pub fn socket_inode(&self) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&self.path).ok().map(|m| m.ino())
+    }
+
+    #[cfg(not(unix))]
+    pub fn socket_inode(&self) -> Option<u64> {
+        None
+    }
+
     /// Accept connections forever, serving each with `handler`.
     #[cfg_attr(unix, allow(unused_mut))]
     pub async fn run<H: Handler>(mut self, handler: Arc<H>, token: Token) -> Result<(), IpcError> {

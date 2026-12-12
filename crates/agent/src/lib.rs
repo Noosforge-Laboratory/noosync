@@ -83,6 +83,7 @@ pub(crate) struct Inner {
     pub discovery: Mutex<Option<Discovery>>,
     pub started: Instant,
     pub shutdown: Notify,
+    pub ipc_socket_inode: Mutex<Option<u64>>,
 }
 
 impl Agent {
@@ -122,6 +123,7 @@ impl Agent {
             discovery: Mutex::default(),
             started: Instant::now(),
             shutdown: Notify::new(),
+            ipc_socket_inode: Mutex::new(None),
         });
         let agent = Self { inner };
         tracing::info!(
@@ -173,6 +175,11 @@ impl Agent {
         let listener = noosync_ipc::Listener::bind(&self.inner.paths)?;
         let token = noosync_ipc::load_or_create_token(&self.inner.paths.ipc_token_file())?;
         tracing::info!(address = listener.address(), "local API listening");
+        *self
+            .inner
+            .ipc_socket_inode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener.socket_inode();
         let handler = Arc::new(handler::IpcHandler(self.inner.clone()));
         tokio::select! {
             r = listener.run(handler, token) => r.map_err(AgentError::from),
@@ -210,8 +217,27 @@ impl Agent {
             self.inner.endpoint.wait_idle(),
         )
         .await;
-        let _ = std::fs::remove_file(self.inner.paths.ipc_socket());
+        self.remove_own_socket();
     }
+
+    #[cfg(unix)]
+    fn remove_own_socket(&self) {
+        use std::os::unix::fs::MetadataExt;
+        let ours = *self
+            .inner
+            .ipc_socket_inode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sock = self.inner.paths.ipc_socket();
+        if let (Some(ino), Ok(meta)) = (ours, std::fs::metadata(&sock)) {
+            if meta.ino() == ino {
+                let _ = std::fs::remove_file(sock);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn remove_own_socket(&self) {}
 }
 
 impl Inner {

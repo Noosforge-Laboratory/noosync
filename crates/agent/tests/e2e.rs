@@ -507,3 +507,59 @@ async fn pause_resume_and_cancel() {
     assert!(!b.downloads().join(".noosync-partial").exists());
     assert!(!b.downloads().join("big (1).bin").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn initiator_rejection_withdraws_remote_prompt_and_retry_gets_new_code() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = start(da.path(), 0).await;
+    let b = start(db.path(), 0).await;
+    let mut eb = b.agent.subscribe();
+    let ResponseData::PairStarted(first) = a
+        .req(Request::Pair {
+            target: PeerTarget::Address { addr: b.addr() },
+        })
+        .await
+    else {
+        panic!()
+    };
+    next_event(&mut eb, |e| matches!(e, Event::PairRequested(_))).await;
+    // The initiating user sees a mismatch and rejects; B never decides.
+    a.req(Request::PairDecision {
+        pair_id: first.pair_id.clone(),
+        accept: false,
+    })
+    .await;
+    let fin = next_event(&mut eb, |e| matches!(e, Event::PairFinished { .. })).await;
+    assert!(
+        matches!(fin, Event::PairFinished { success: false, .. }),
+        "{fin:?}"
+    );
+    match b.req(Request::ListPrompts).await {
+        ResponseData::Prompts { pairs, .. } => assert!(pairs.is_empty(), "{pairs:?}"),
+        other => panic!("{other:?}"),
+    }
+    // Reusing the same connection still yields a fresh code per attempt
+    // (probability of an accidental collision: 1e-6).
+    let ResponseData::PairStarted(second) = a
+        .req(Request::Pair {
+            target: PeerTarget::Address { addr: b.addr() },
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_ne!(first.code, second.code);
+    let Event::PairRequested(on_b) =
+        next_event(&mut eb, |e| matches!(e, Event::PairRequested(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(on_b.code, second.code);
+    a.req(Request::PairDecision {
+        pair_id: second.pair_id.clone(),
+        accept: false,
+    })
+    .await;
+    next_event(&mut eb, |e| matches!(e, Event::PairFinished { .. })).await;
+    assert!(pair(&a, &b, true).await);
+}

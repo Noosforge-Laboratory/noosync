@@ -2192,6 +2192,7 @@ dependencies = [
  "clap",
  "noosync-core",
  "noosync-ipc",
+ "serde",
  "serde_json",
  "tokio",
 ]

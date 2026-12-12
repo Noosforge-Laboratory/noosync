@@ -115,6 +115,24 @@ impl Drop for Discovery {
     }
 }
 
+/// Deduplicate and order advertised addresses for connection attempts.
+///
+/// IPv6 link-local addresses are dropped because they are unusable without
+/// an interface scope. Private/global IPv4 comes first, then IPv6, then
+/// loopback (useful only for several agents on one host).
+pub fn usable_addresses(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = addrs
+        .into_iter()
+        .filter(|a| match a {
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80 && !v6.is_unspecified(),
+            IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_link_local(),
+        })
+        .collect();
+    out.sort_by_key(|a| (a.is_loopback(), !a.is_ipv4(), *a));
+    out.dedup();
+    out
+}
+
 fn device_from_fullname(fullname: &str) -> Option<DeviceId> {
     fullname.split('.').next()?.parse().ok()
 }
@@ -136,13 +154,11 @@ fn browse_loop(
                 if info.get_property_val_str("id") != Some(id.to_string().as_str()) || id == own {
                     continue;
                 }
-                let mut addresses: Vec<IpAddr> = info
-                    .get_addresses()
-                    .iter()
-                    .map(mdns_sd::ScopedIp::to_ip_addr)
-                    .collect();
-                // Prefer IPv4, then stable ordering.
-                addresses.sort_by_key(|a| (!a.is_ipv4(), *a));
+                let addresses = usable_addresses(
+                    info.get_addresses()
+                        .iter()
+                        .map(mdns_sd::ScopedIp::to_ip_addr),
+                );
                 known.insert(info.get_fullname().to_string(), id);
                 DiscoveryEvent::Found(Announcement {
                     device_id: id,
@@ -172,6 +188,28 @@ fn browse_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_filtering() {
+        let addrs: Vec<IpAddr> = [
+            "fe80::1",
+            "fe80::1",
+            "127.0.0.1",
+            "192.168.1.5",
+            "2001:db8::1",
+            "169.254.1.1",
+            "192.168.1.5",
+            "10.0.0.2",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let out: Vec<String> = usable_addresses(addrs)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(out, ["10.0.0.2", "192.168.1.5", "2001:db8::1", "127.0.0.1"]);
+    }
 
     #[test]
     fn fullname_parsing() {

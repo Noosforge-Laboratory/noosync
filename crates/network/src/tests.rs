@@ -39,10 +39,15 @@ async fn mutual_auth_identifies_both_peers_and_sas_matches() {
     assert_eq!(echo, b"hello");
     let server_side = accept.await.unwrap();
     assert_eq!(server_side.peer_id(), client_id);
+    // A different attempt nonce yields an unrelated code (1e-6 collision chance).
+    assert_ne!(
+        conn.pairing_code(b"n1").unwrap(),
+        conn.pairing_code(b"n2").unwrap()
+    );
     // Both ends of the same TLS session derive the same pairing code.
     assert_eq!(
-        conn.pairing_code().unwrap(),
-        server_side.pairing_code().unwrap()
+        conn.pairing_code(b"n1").unwrap(),
+        server_side.pairing_code(b"n1").unwrap()
     );
 }
 
@@ -61,13 +66,13 @@ async fn sas_differs_between_sessions() {
         .connect(addr, None)
         .await
         .unwrap()
-        .pairing_code()
+        .pairing_code(b"n1")
         .unwrap();
     let b = client
         .connect(addr, None)
         .await
         .unwrap()
-        .pairing_code()
+        .pairing_code(b"n1")
         .unwrap();
     // A relaying attacker necessarily runs two different TLS sessions.
     // (1 in 10^6 chance of a collision in this test.)

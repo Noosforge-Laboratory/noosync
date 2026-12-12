@@ -17,6 +17,8 @@ use crate::{AgentError, Inner};
 const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Unpaired peers may hold at most this many connections at once.
 const MAX_UNTRUSTED_CONNECTIONS: usize = 8;
+/// Candidate addresses dialled concurrently when connecting to a device.
+const MAX_PARALLEL_CONNECTS: usize = 8;
 
 pub async fn accept_loop(inner: Arc<Inner>) {
     while let Some(incoming) = inner.endpoint.accept().await {
@@ -200,25 +202,31 @@ pub async fn connect_to(inner: &Arc<Inner>, peer: DeviceId) -> Result<PeerConnec
             peer.short()
         )));
     }
+    // Try all candidates concurrently; the first authenticated connection wins.
+    let mut attempts = tokio::task::JoinSet::new();
+    for addr in addrs.into_iter().take(MAX_PARALLEL_CONNECTS) {
+        let ep = inner.endpoint.clone();
+        attempts.spawn(async move { (addr, ep.connect(addr, Some(peer)).await) });
+    }
     let mut last = None;
-    for addr in addrs {
-        match inner.endpoint.connect(addr, Some(peer)).await {
-            Ok(conn) => {
+    while let Some(res) = attempts.join_next().await {
+        match res {
+            Ok((_, Ok(conn))) => {
+                attempts.abort_all();
                 let _ = inner
                     .trust
                     .touch(peer, Some(&conn.remote_addr().to_string()));
                 tokio::spawn(serve_connection(inner.clone(), conn.clone()));
                 return Ok(conn);
             }
-            Err(e) => {
+            Ok((addr, Err(e))) => {
                 tracing::debug!(%addr, "connect failed: {e}");
-                last = Some(e);
+                last = Some(e.to_string());
             }
+            Err(e) => last = Some(e.to_string()),
         }
     }
-    Err(AgentError::Offline(
-        last.map(|e| e.to_string()).unwrap_or_default(),
-    ))
+    Err(AgentError::Offline(last.unwrap_or_default()))
 }
 
 /// Connect to an explicit address (manual connection, used for pairing).

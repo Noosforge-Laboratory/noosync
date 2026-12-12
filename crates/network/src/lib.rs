@@ -189,11 +189,12 @@ impl PeerConnection {
         SocketAddr::new(a.ip().to_canonical(), a.port())
     }
 
-    /// The pairing short authentication string for this TLS session.
-    pub fn pairing_code(&self) -> Result<String, NetworkError> {
+    /// The pairing short authentication string for this TLS session and
+    /// pairing attempt (`context` is the attempt's nonce).
+    pub fn pairing_code(&self, context: &[u8]) -> Result<String, NetworkError> {
         let mut material = [0u8; SAS_MATERIAL_LEN];
         self.conn
-            .export_keying_material(&mut material, noosync_identity::PAIRING_SAS_LABEL, b"")
+            .export_keying_material(&mut material, noosync_identity::PAIRING_SAS_LABEL, context)
             .map_err(|_| NetworkError::Config("TLS exporter unavailable".into()))?;
         Ok(noosync_identity::pairing_code(&material))
     }

@@ -37,6 +37,9 @@ message DeviceInfo {
 // Opens a pairing stream. Allowed from untrusted devices.
 message PairRequest {
   DeviceInfo device = 1;
+  // 16 random bytes chosen by the initiator; used as the TLS exporter
+  // context so every pairing attempt yields a fresh code.
+  bytes nonce = 2;
 }
 
 // Each side sends exactly one decision after its local user compared the
