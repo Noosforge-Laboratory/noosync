@@ -1,0 +1,372 @@
+//! Application shell: navigation, prompts, notifications and drag-and-drop.
+
+use std::time::Duration;
+
+use eframe::egui::{self, RichText};
+use noosync_core::Paths;
+use noosync_core::util::format_bytes;
+
+use crate::backend::{Backend, Command, lock};
+use crate::{components, screens, theme};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Overview,
+    Devices,
+    Transfers,
+    Security,
+    Settings,
+}
+
+impl Screen {
+    const ALL: [(Screen, &'static str); 5] = [
+        (Screen::Overview, "Overview"),
+        (Screen::Devices, "Devices"),
+        (Screen::Transfers, "File transfer"),
+        (Screen::Security, "Security"),
+        (Screen::Settings, "Settings"),
+    ];
+}
+
+/// Per-window UI state that is not agent state.
+#[derive(Default)]
+pub struct UiState {
+    pub manual_addr: String,
+    pub selected_device: Option<String>,
+    pub name_edit: Option<String>,
+    pub rate_edit: String,
+    pub audit_loaded: bool,
+}
+
+pub struct NoosyncApp {
+    backend: Backend,
+    screen: Screen,
+    ui_state: UiState,
+    capture: Option<Capture>,
+}
+
+/// Developer aid: `NOOSYNC_DESKTOP_CAPTURE=out.ppm` renders the window for a
+/// few seconds, saves a screenshot (PPM) and exits. Used for documentation
+/// and for verifying the UI on machines without screenshot tools.
+struct Capture {
+    path: std::path::PathBuf,
+    started: std::time::Instant,
+    requested: bool,
+}
+
+impl NoosyncApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, paths: Paths) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let screen = match std::env::var("NOOSYNC_DESKTOP_SCREEN").as_deref() {
+            Ok("devices") => Screen::Devices,
+            Ok("transfers") => Screen::Transfers,
+            Ok("security") => Screen::Security,
+            Ok("settings") => Screen::Settings,
+            _ => Screen::Overview,
+        };
+        if let Ok(theme) = std::env::var("NOOSYNC_DESKTOP_THEME") {
+            cc.egui_ctx.set_theme(if theme == "light" {
+                egui::ThemePreference::Light
+            } else {
+                egui::ThemePreference::Dark
+            });
+        }
+        let capture = std::env::var_os("NOOSYNC_DESKTOP_CAPTURE").map(|p| Capture {
+            path: p.into(),
+            started: std::time::Instant::now(),
+            requested: false,
+        });
+        Self {
+            backend: Backend::start(cc.egui_ctx.clone(), paths),
+            screen,
+            ui_state: UiState::default(),
+            capture,
+        }
+    }
+}
+
+impl eframe::App for NoosyncApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let state = self.backend.state.clone();
+        let s = lock(&state);
+
+        // Keyboard navigation: Ctrl+1..5 switch screens.
+        ctx.input(|i| {
+            for (n, (screen, _)) in Screen::ALL.iter().enumerate() {
+                let key = [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                ][n];
+                if i.modifiers.command && i.key_pressed(key) {
+                    self.screen = *screen;
+                }
+            }
+        });
+
+        egui::Panel::left("nav")
+            .exact_size(200.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::sidebar_fill(ui))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Noosync")
+                        .size(22.0)
+                        .strong()
+                        .color(theme::ACCENT),
+                );
+                ui.label(RichText::new("One Workspace. Every Device.").small().weak());
+                ui.add_space(16.0);
+                for (screen, label) in Screen::ALL {
+                    let mut text = RichText::new(label).size(15.0);
+                    if screen == self.screen {
+                        text = text.strong();
+                    }
+                    let badge = match screen {
+                        Screen::Devices => s.pair_prompts.len(),
+                        Screen::Transfers => {
+                            s.transfer_prompts.len()
+                                + s.transfers.iter().filter(|t| !t.is_finished()).count()
+                        }
+                        _ => 0,
+                    };
+                    let label = if badge > 0 {
+                        format!("{label}  ({badge})")
+                    } else {
+                        label.to_string()
+                    };
+                    let _ = text;
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 30.0],
+                            egui::Button::selectable(screen == self.screen, label),
+                        )
+                        .clicked()
+                    {
+                        self.screen = screen;
+                    }
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    if s.connected {
+                        components::status_dot(ui, theme::OK, "Agent running");
+                    } else {
+                        components::status_dot(ui, theme::ERR, "Agent not running");
+                    }
+                    if let Some(st) = &s.status {
+                        ui.label(RichText::new(&st.device_name).weak());
+                    }
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ui, |ui| {
+                if !s.connected {
+                    agent_offline(ui, s.connection_error.as_deref(), &self.backend);
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.screen {
+                        Screen::Overview => {
+                            screens::overview(ui, &s, &self.backend, &mut self.ui_state)
+                        }
+                        Screen::Devices => {
+                            screens::devices(ui, &s, &self.backend, &mut self.ui_state)
+                        }
+                        Screen::Transfers => {
+                            screens::transfers(ui, &s, &self.backend, &mut self.ui_state)
+                        }
+                        Screen::Security => {
+                            screens::security(ui, &s, &self.backend, &mut self.ui_state)
+                        }
+                        Screen::Settings => {
+                            screens::settings(ui, &s, &self.backend, &mut self.ui_state)
+                        }
+                    });
+            });
+
+        // Pairing prompt (one at a time).
+        if let Some(p) = s.pair_prompts.first().cloned() {
+            egui::Modal::new(egui::Id::unique(("pair", &p.pair_id))).show(&ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new(if p.initiated_locally { "Pairing" } else { "Pairing request" }).size(18.0).strong());
+                ui.label(format!("{} ({})", p.device_name, p.remote_addr));
+                ui.add_space(10.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(&p.code).size(40.0).monospace().strong().color(theme::ACCENT));
+                });
+                ui.add_space(10.0);
+                ui.label("Check that the other device shows exactly the same code. Only confirm if it matches.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Codes match — pair").strong()).clicked() {
+                        self.backend.send(Command::PairDecision { pair_id: p.pair_id.clone(), accept: true });
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.backend.send(Command::PairDecision { pair_id: p.pair_id.clone(), accept: false });
+                    }
+                });
+            });
+        } else if let Some(t) = s.transfer_prompts.first().cloned() {
+            egui::Modal::new(egui::Id::unique(("xfer", &t.transfer_id))).show(&ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(RichText::new("Incoming files").size(18.0).strong());
+                ui.label(format!(
+                    "{} wants to send {} file(s), {}.",
+                    t.device_name,
+                    t.file_count,
+                    format_bytes(t.total_bytes)
+                ));
+                for p in &t.preview {
+                    ui.label(RichText::new(p).monospace().weak());
+                }
+                ui.label(RichText::new(format!("Saved to {}", t.destination.display())).small());
+                ui.label(
+                    RichText::new("Received files are never opened or executed automatically.")
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Accept").strong()).clicked() {
+                        self.backend.send(Command::TransferDecision {
+                            transfer_id: t.transfer_id.clone(),
+                            accept: true,
+                        });
+                    }
+                    if ui.button("Decline").clicked() {
+                        self.backend.send(Command::TransferDecision {
+                            transfer_id: t.transfer_id.clone(),
+                            accept: false,
+                        });
+                    }
+                });
+            });
+        }
+
+        // Drag and drop onto the window sends to the selected paired device.
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        let target = self
+            .ui_state
+            .selected_device
+            .as_ref()
+            .and_then(|id| s.devices.iter().find(|d| &d.device_id == id && d.trusted))
+            .map(|d| (d.device_id.clone(), d.name.clone()));
+        if hovering {
+            let msg = match &target {
+                Some((_, name)) => format!("Drop to send to {name}"),
+                None => "Select a paired device first (Devices or File transfer page)".to_string(),
+            };
+            egui::Area::new(egui::Id::unique("drop-hint"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    components::card(ui, |ui| ui.label(RichText::new(msg).size(18.0).strong()));
+                });
+        }
+        let notices: Vec<_> = s.notices.clone();
+        let any_active = s.transfers.iter().any(|t| !t.is_finished());
+        drop(s);
+        if !dropped.is_empty() {
+            match target {
+                Some((id, _)) => self.backend.send(Command::Send {
+                    device_id: id,
+                    paths: dropped,
+                }),
+                None => lock(&state).notices.push(crate::backend::Notice {
+                    text: "Select a paired device before dropping files.".into(),
+                    error: true,
+                    at: std::time::Instant::now(),
+                }),
+            }
+        }
+
+        // Notifications (bottom-right, auto-expire).
+        let live: Vec<_> = notices
+            .iter()
+            .filter(|n| n.at.elapsed() < Duration::from_secs(6))
+            .collect();
+        if !live.is_empty() {
+            egui::Area::new(egui::Id::unique("notices"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+                .show(&ctx, |ui| {
+                    for n in live {
+                        components::card(ui, |ui| {
+                            ui.set_max_width(360.0);
+                            let color = if n.error {
+                                theme::ERR
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            ui.label(RichText::new(&n.text).color(color));
+                        });
+                    }
+                });
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        if any_active {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        self.handle_capture(&ctx);
+    }
+}
+
+impl NoosyncApp {
+    fn handle_capture(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.capture.as_mut() else {
+            return;
+        };
+        if !c.requested && c.started.elapsed() > Duration::from_secs(4) {
+            c.requested = true;
+            let path = c.path.clone();
+            let ctx2 = ctx.clone();
+            let cb = egui::ScreenshotCallback::new(move |image| {
+                let [w, h] = image.resolution();
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                for px in image.pixels() {
+                    out.extend_from_slice(&[px.r(), px.g(), px.b()]);
+                }
+                if let Err(e) = std::fs::write(&path, out) {
+                    tracing::error!("cannot save capture: {e}");
+                }
+                ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+            });
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+fn agent_offline(ui: &mut egui::Ui, error: Option<&str>, backend: &Backend) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(80.0);
+        ui.label(RichText::new("The Noosync agent is not running").size(20.0).strong());
+        ui.label(RichText::new("The agent runs in the background and does the actual networking and file transfer.").weak());
+        if let Some(e) = error {
+            ui.label(RichText::new(e).small().weak());
+        }
+        ui.add_space(12.0);
+        if ui.button(RichText::new("Start agent").strong()).clicked() {
+            backend.send(Command::StartAgent);
+        }
+        ui.label(RichText::new("Or run `noosyncd` yourself. This window reconnects automatically.").small().weak());
+    });
+}

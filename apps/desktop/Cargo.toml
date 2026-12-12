@@ -14,7 +14,6 @@ workspace = true
 [dependencies]
 noosync-core.workspace = true
 noosync-ipc.workspace = true
-anyhow.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 eframe.workspace = true

@@ -2216,7 +2216,6 @@ dependencies = [
 name = "noosync-desktop"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "eframe",
  "noosync-core",
  "noosync-ipc",

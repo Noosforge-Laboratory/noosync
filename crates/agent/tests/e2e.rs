@@ -1,5 +1,8 @@
 //! End-to-end tests: two real agents talking QUIC over loopback.
 
+// Test helpers outside `#[test]` functions panic on setup failure on purpose.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -398,7 +401,7 @@ async fn resume_after_sender_restart() {
         })
         .await;
     let received_before = t.done_bytes;
-    assert!(received_before >= 2 * 1024 * 1024 && received_before < 8 * 1024 * 1024);
+    assert!((2 * 1024 * 1024..8 * 1024 * 1024).contains(&received_before));
 
     // Restart the sender with the same state directory; it resumes by itself
     // (rate-limited again so we can observe the receiver's progress).
