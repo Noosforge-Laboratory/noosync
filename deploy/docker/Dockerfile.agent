@@ -1,0 +1,11 @@
+# Minimal runtime image for the Noosync agent and CLI.
+# Binaries are built on the host (`cargo build --release`) and copied in;
+# see scripts/docker-e2e.sh. The base must provide a glibc at least as new as
+# the one the binaries were linked against.
+ARG BASE=debian:trixie-slim
+FROM ${BASE}
+COPY noosyncd noosync /usr/local/bin/
+ENV NOOSYNC_HOME=/data RUST_LOG=info
+VOLUME ["/data"]
+EXPOSE 47820/udp
+ENTRYPOINT ["/usr/local/bin/noosyncd"]
