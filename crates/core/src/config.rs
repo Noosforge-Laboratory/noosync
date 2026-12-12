@@ -24,6 +24,23 @@ pub struct Config {
     pub kvm: KvmConfig,
     pub remote: RemoteConfig,
     pub audio: AudioConfig,
+    pub links: LinksConfig,
+}
+
+/// Links (web pages) received from other devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinksConfig {
+    /// Open links from the user's own devices immediately in the browser.
+    pub auto_open_own: bool,
+}
+
+impl Default for LinksConfig {
+    fn default() -> Self {
+        Self {
+            auto_open_own: true,
+        }
+    }
 }
 
 /// Remote desktop settings of *this* device. Who may view or control it is
@@ -210,6 +227,7 @@ impl Default for Config {
             kvm: KvmConfig::default(),
             remote: RemoteConfig::default(),
             audio: AudioConfig::default(),
+            links: LinksConfig::default(),
         }
     }
 }

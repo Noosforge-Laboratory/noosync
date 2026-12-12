@@ -105,6 +105,14 @@ enum Cmd {
     },
     /// Links other devices sent to this one.
     Links,
+    /// Mark a paired device as your own: every permission (input, clipboard,
+    /// files, screen, control, sound), transfers and screen sessions
+    /// accepted without asking, links opened at once. `off` brings prompts back.
+    Own {
+        device: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Automatically accept transfers from a trusted device.
     AutoAccept {
         device: String,
@@ -505,6 +513,24 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 println!("{}  from {:<16} {}{title}", l.id, l.name, l.url);
             }
+        }
+        Cmd::Own { device, state } => {
+            let d = resolve_device(&client, &device).await?;
+            client
+                .call(Request::SetOwnDevice {
+                    device_id: d.device_id,
+                    enabled: state == "on",
+                })
+                .await?;
+            println!(
+                "{}: {}",
+                d.name,
+                if state == "on" {
+                    "your device: everything allowed, nothing asked"
+                } else {
+                    "no longer marked as your device (prompts are back)"
+                }
+            );
         }
         Cmd::AutoAccept { device, state } => {
             let d = resolve_device(&client, &device).await?;

@@ -110,6 +110,11 @@ pub async fn receive(
             .map_or(0, |d| d.as_secs()),
     };
     let _ = inner.trust.audit(Some(peer), "link_received", &info.url);
+    // From the user's own device a link opens right away ("move a tab").
+    // Only validated http(s) URLs get here; nothing else is ever opened.
+    if inner.trust.is_own(peer).unwrap_or(false) && inner.cfg().links.auto_open_own {
+        open_in_browser(&info.url);
+    }
     inner.links.push(info.clone());
     inner.emit(Event::LinkReceived(info));
     write_envelope(&mut send, &pb::Envelope::new(Body::LinkAck(pb::LinkAck {}))).await?;
@@ -153,6 +158,27 @@ pub async fn send(
             message: e.message,
         }),
         _ => Err(AgentError::Invalid("bad reply to link".into())),
+    }
+}
+
+/// Open a validated http(s) URL in the default browser of this session.
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    let r = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    match r {
+        Ok(mut child) => {
+            // Reap it without blocking the agent.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => tracing::warn!("could not open the link: {e}"),
     }
 }
 

@@ -253,7 +253,10 @@ pub async fn serve_remote(
         control = false;
         note = "view only: this device has not been allowed to control the host".into();
     }
+    // The user's own devices are never asked about.
+    let own = inner.trust.is_own(peer).unwrap_or(false);
     if cfg.ask
+        && !own
         && !ask_user(
             &inner,
             peer,
@@ -613,6 +616,10 @@ fn encoder_thread(
 ) {
     let mut enc: Option<VideoEncoder> = None;
     let mut last = Instant::now() - Duration::from_secs(1);
+    // The frame already captured goes out first: a source that only sends
+    // frames on change (the Linux portal on an idle screen) may not send
+    // another for a long time.
+    frames.mark_changed();
     while !shared.stop.load(Ordering::Relaxed) {
         // Wait until the writer can take a packet, then for a new frame.
         let Ok(permit) = rt.block_on(out.reserve()) else {

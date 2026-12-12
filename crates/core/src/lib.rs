@@ -9,7 +9,9 @@ pub mod logging;
 pub mod paths;
 pub mod util;
 
-pub use config::{AudioConfig, Config, KvmConfig, KvmNeighbor, RemoteConfig, TransferConfig};
+pub use config::{
+    AudioConfig, Config, KvmConfig, KvmNeighbor, LinksConfig, RemoteConfig, TransferConfig,
+};
 pub use db::Db;
 pub use paths::Paths;
 

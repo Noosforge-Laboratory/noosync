@@ -272,6 +272,20 @@ fn device_card_body(
                             folder: false,
                         });
                     }
+                    let mut own = d.own_device;
+                    if ui
+                        .checkbox(&mut own, "My device")
+                        .on_hover_text(
+                            "This is my own device: allow everything (mouse & keyboard, clipboard, \
+                             files, screen, control, sound) and never ask.",
+                        )
+                        .changed()
+                    {
+                        backend.send(Command::OwnDevice {
+                            device_id: d.device_id.clone(),
+                            enabled: own,
+                        });
+                    }
                     let mut auto = d.auto_accept;
                     if ui
                         .checkbox(&mut auto, "Auto-accept")

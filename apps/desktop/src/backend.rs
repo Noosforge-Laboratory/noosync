@@ -67,6 +67,10 @@ pub enum Command {
         device_id: String,
         enabled: bool,
     },
+    OwnDevice {
+        device_id: String,
+        enabled: bool,
+    },
     Ping(String),
     /// Turn one permission of a paired device on or off.
     SetCapability {
@@ -526,6 +530,11 @@ async fn run_command(
         Command::Revoke(id) => {
             client.call(Request::Revoke { device_id: id }).await?;
             notice(state, "Device trust revoked.", false);
+        }
+        Command::OwnDevice { device_id, enabled } => {
+            client
+                .call(Request::SetOwnDevice { device_id, enabled })
+                .await?;
         }
         Command::AutoAccept { device_id, enabled } => {
             client

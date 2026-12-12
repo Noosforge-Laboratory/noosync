@@ -80,6 +80,17 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             inner.emit(Event::DevicesChanged);
             ResponseData::Done
         }
+        Request::SetOwnDevice { device_id, enabled } => {
+            let id = parse_id(&device_id)?;
+            if !inner.trust.set_own(id, enabled)? {
+                return Err(AgentError::NotPaired(id.short()));
+            }
+            if let Some(d) = inner.trust.get(id)? {
+                capabilities_changed(inner, id, d.capabilities);
+            }
+            inner.emit(Event::DevicesChanged);
+            ResponseData::Done
+        }
         Request::SetAutoAccept { device_id, enabled } => {
             let id = parse_id(&device_id)?;
             if !inner.trust.set_auto_accept(id, enabled)? {
@@ -109,20 +120,7 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
                 "capabilities",
                 &caps.iter().map(|c| c.name()).collect::<Vec<_>>().join(","),
             )?;
-            if !caps.contains(Capability::Input) {
-                inner.kvm.drop_controller(id);
-            }
-            if !caps.contains(Capability::Audio) {
-                inner.audio.permission_removed(id);
-            }
-            if caps.contains(Capability::Clipboard) {
-                crate::kvm::clipboard_granted(inner, id);
-            }
-            inner.remote.permissions_changed(
-                id,
-                caps.contains(Capability::Screen),
-                caps.contains(Capability::Remote),
-            );
+            capabilities_changed(inner, id, caps);
             inner.emit(Event::DevicesChanged);
             ResponseData::Done
         }
@@ -315,6 +313,7 @@ fn devices(inner: &Inner) -> Result<Vec<DeviceEntry>, AgentError> {
                     .map(|c| c.name().to_string())
                     .collect(),
                 auto_accept: d.auto_accept,
+                own_device: inner.trust.is_own(d.id).unwrap_or(false),
                 last_seen: d.last_seen,
                 rtt_ms: None,
             },
@@ -342,6 +341,7 @@ fn devices(inner: &Inner) -> Result<Vec<DeviceEntry>, AgentError> {
             version: String::new(),
             capabilities: Vec::new(),
             auto_accept: false,
+            own_device: false,
             last_seen: None,
             rtt_ms: None,
         });
@@ -493,4 +493,22 @@ fn update_settings(inner: &Arc<Inner>, s: SettingsUpdate) -> Result<(), AgentErr
         inner.start_discovery()?;
     }
     Ok(())
+}
+
+/// Apply what follows from a device's new capabilities to running sessions.
+fn capabilities_changed(inner: &Arc<Inner>, id: DeviceId, caps: CapabilitySet) {
+    if !caps.contains(Capability::Input) {
+        inner.kvm.drop_controller(id);
+    }
+    if !caps.contains(Capability::Audio) {
+        inner.audio.permission_removed(id);
+    }
+    if caps.contains(Capability::Clipboard) {
+        crate::kvm::clipboard_granted(inner, id);
+    }
+    inner.remote.permissions_changed(
+        id,
+        caps.contains(Capability::Screen),
+        caps.contains(Capability::Remote),
+    );
 }

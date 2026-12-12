@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS trusted_devices (
     last_seen INTEGER,
     last_addr TEXT
 );
+CREATE TABLE IF NOT EXISTS own_devices (
+    id TEXT PRIMARY KEY NOT NULL
+);
 CREATE TABLE IF NOT EXISTS peer_addresses (
     id TEXT NOT NULL,
     addr TEXT NOT NULL,
@@ -168,6 +171,10 @@ impl TrustStore {
                 params![id.to_string()],
             )?;
             db.execute(
+                "DELETE FROM own_devices WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            db.execute(
                 "DELETE FROM trusted_devices WHERE id = ?1",
                 params![id.to_string()],
             )?
@@ -210,6 +217,57 @@ impl TrustStore {
             params![id.to_string(), now_unix(), addr],
         )?;
         Ok(())
+    }
+
+    /// Capabilities an "own device" gets: everything that is implemented.
+    pub const OWN_DEVICE_CAPS: [Capability; 7] = [
+        Capability::Input,
+        Capability::Clipboard,
+        Capability::Transfer,
+        Capability::Filesystem,
+        Capability::Screen,
+        Capability::Remote,
+        Capability::Audio,
+    ];
+
+    /// Whether the user marked this paired device as their own (no prompts).
+    pub fn is_own(&self, id: DeviceId) -> Result<bool, PermissionError> {
+        Ok(self
+            .db
+            .lock()
+            .query_row(
+                "SELECT 1 FROM own_devices WHERE id = ?1",
+                params![id.to_string()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Mark or unmark a paired device as the user's own. Marking grants
+    /// every implemented capability and auto-accepts its transfers; only an
+    /// explicit user action may call this. Unmarking keeps the capabilities
+    /// (the user can lower them) but prompts come back.
+    pub fn set_own(&self, id: DeviceId, own: bool) -> Result<bool, PermissionError> {
+        if self.get(id)?.is_none() {
+            return Ok(false);
+        }
+        if own {
+            let caps: CapabilitySet = Self::OWN_DEVICE_CAPS.into_iter().collect();
+            self.set_capabilities(id, caps)?;
+            self.set_auto_accept(id, true)?;
+            self.db.lock().execute(
+                "INSERT OR IGNORE INTO own_devices (id) VALUES (?1)",
+                params![id.to_string()],
+            )?;
+        } else {
+            self.db.lock().execute(
+                "DELETE FROM own_devices WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+        }
+        self.audit(Some(id), "own_device", &own.to_string())?;
+        Ok(true)
     }
 
     /// Replace the addresses a trusted peer says it can be reached at.
@@ -330,6 +388,31 @@ mod tests {
         let audit = s.recent_audit(10).unwrap();
         assert_eq!(audit[0].event, "revoked");
         assert_eq!(audit[1].event, "paired");
+    }
+
+    #[test]
+    fn own_device_grants_everything_and_is_cleared_by_revoke() {
+        let s = store();
+        let id = DeviceId::from_bytes([9; 32]);
+        assert!(
+            !s.set_own(id, true).unwrap(),
+            "unpaired devices cannot be own"
+        );
+        s.add_paired(id, "mine", CapabilitySet::default_after_pairing())
+            .unwrap();
+        assert!(!s.is_own(id).unwrap());
+        assert!(s.set_own(id, true).unwrap());
+        let d = s.get(id).unwrap().unwrap();
+        assert!(s.is_own(id).unwrap() && d.auto_accept);
+        for c in TrustStore::OWN_DEVICE_CAPS {
+            assert!(d.capabilities.contains(c), "{c:?}");
+        }
+        assert!(!d.capabilities.contains(Capability::Automation));
+        s.set_own(id, false).unwrap();
+        assert!(!s.is_own(id).unwrap());
+        s.set_own(id, true).unwrap();
+        s.revoke(id).unwrap();
+        assert!(!s.is_own(id).unwrap());
     }
 
     #[test]

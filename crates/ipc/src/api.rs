@@ -33,6 +33,11 @@ pub enum Request {
     Revoke {
         device_id: String,
     },
+    /// Mark a paired device as the user's own (all permissions, no prompts).
+    SetOwnDevice {
+        device_id: String,
+        enabled: bool,
+    },
     SetAutoAccept {
         device_id: String,
         enabled: bool,
@@ -388,6 +393,9 @@ pub struct DeviceEntry {
     pub version: String,
     pub capabilities: Vec<String>,
     pub auto_accept: bool,
+    /// The user's own device: everything allowed, never asked.
+    #[serde(default)]
+    pub own_device: bool,
     pub last_seen: Option<i64>,
     pub rtt_ms: Option<f64>,
 }
