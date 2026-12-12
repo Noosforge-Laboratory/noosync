@@ -2545,9 +2545,12 @@ dependencies = [
 name = "noosync-screen"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "openh264",
+ "pipewire",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "windows-sys 0.61.2",
  "yuv",
 ]
