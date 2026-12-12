@@ -29,8 +29,10 @@ disagree and a decision is needed.
 ## 5.2 Display management · 5.3 Input sharing · 5.4 Clipboard · 5.6 Remote desktop
 All **Missing**. The capability bits (`INPUT`, `CLIPBOARD`, `SCREEN`,
 `REMOTE`) and the permission check exist, but no feature uses them.
-Platform research is in TECHNICAL_DECISIONS.md; Phase 0 spikes have **not**
-been run.
+Phase 0 spikes ran on GNOME 50 Wayland (12 Dec 2026): display enumeration,
+pointer injection, pointer capture and two-way clipboard are feasible via
+portals; keyboard not yet verified; Windows not run. See
+[PHASE0_FEASIBILITY.md](../platform/PHASE0_FEASIBILITY.md).
 
 ## 5.5 File transfer
 | Requirement | Status | Evidence / gap |

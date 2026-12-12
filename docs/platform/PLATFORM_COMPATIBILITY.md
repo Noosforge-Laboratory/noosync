@@ -17,7 +17,8 @@ Only Linux has been tested. Nothing on Windows or macOS has been executed.
 | Pairing / QUIC sessions | ✅ | ↔ | ⚠️ | ⚠️ |
 | File/folder transfer, resume | ✅ | ↔ | ⚠️ Windows path rules are unit-tested on Linux 🧪 | ⚠️ |
 | File drag and drop into the window | ⚠️ implemented via winit; not exercised by an automated test | ⚠️ | ⚠️ | ⚠️ |
-| Input sharing, clipboard, remote desktop | ❌ | ❌ | ❌ | ❌ |
+| Input sharing, clipboard, remote desktop (product) | ❌ | ❌ | ❌ | ❌ |
+| Phase 0 spikes: display enumeration, pointer injection, pointer capture, clipboard read/write | ✅ GNOME 50 (see [PHASE0_FEASIBILITY.md](PHASE0_FEASIBILITY.md)); keyboard not verified | — | — | — |
 
 ## Known platform notes
 * **Windows:** cross-compilation needs `mingw-w64` (not installed on the

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["spikes"]
 members = [
     "crates/core",
     "crates/identity",
