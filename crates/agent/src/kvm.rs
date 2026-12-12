@@ -24,9 +24,9 @@ use noosync_input::backend::{
     CaptureCmd, CaptureEvent, ClipboardCmd, ClipboardEvent, InjectCmd, InjectEvent, InjectHandle,
 };
 use noosync_input::event::{PressedTracker, ReleaseChord};
-use noosync_input::layout::{Step, VirtualCursor};
-use noosync_input::{Desktop, Edge, InputEvent, Platform, Rect};
-use noosync_ipc::{Event, KvmInfo, KvmNeighborInfo};
+use noosync_input::layout::{Step, VirtualCursor, Zone};
+use noosync_input::{Desktop, InputEvent, Platform, Rect};
+use noosync_ipc::{Event, KvmInfo, KvmNeighborInfo, ScreenRect};
 use noosync_network::{RecvStream, SendStream};
 use noosync_permissions::Capability;
 use noosync_protocol::pb::{self, envelope::Body};
@@ -53,6 +53,9 @@ pub(crate) struct KvmState {
     info: Mutex<KvmInfo>,
     rtts: Mutex<VecDeque<f64>>,
     problems: Mutex<HashMap<DeviceId, Option<String>>>,
+    /// Monitors: this device's, and each neighbour's from its last link.
+    local_displays: Mutex<Vec<Rect>>,
+    peer_displays: Mutex<HashMap<DeviceId, Vec<Rect>>>,
     injector: tokio::sync::Mutex<Option<Injector>>,
     controllers: Mutex<HashMap<DeviceId, watch::Sender<bool>>>,
     clip: ClipHub,
@@ -91,6 +94,8 @@ impl KvmState {
             task: Mutex::default(),
             rtts: Mutex::default(),
             problems: Mutex::default(),
+            local_displays: Mutex::default(),
+            peer_displays: Mutex::default(),
             injector: tokio::sync::Mutex::new(None),
             controllers: Mutex::default(),
             clip: ClipHub {
@@ -149,6 +154,32 @@ impl Inner {
             .clone();
         info.enabled = cfg.enabled;
         info.clipboard = cfg.clipboard;
+        info.pointer_speed = cfg.pointer_speed;
+        info.scroll_speed = cfg.scroll_speed;
+        info.invert_scroll = cfg.invert_scroll;
+        let rects = |v: &[Rect]| {
+            v.iter()
+                .map(|r| ScreenRect {
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                })
+                .collect::<Vec<_>>()
+        };
+        info.displays = rects(
+            &self
+                .kvm
+                .local_displays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let peer_displays = self
+            .kvm
+            .peer_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let problems = self
             .kvm
             .problems
@@ -168,6 +199,12 @@ impl Inner {
                     device_id: n.device_id.clone(),
                     name,
                     edge: n.edge.clone(),
+                    start: n.start,
+                    end: n.end,
+                    displays: id
+                        .and_then(|id| peer_displays.get(&id))
+                        .map(|d| rects(d))
+                        .unwrap_or_default(),
                     ready: matches!(problem, Some(None)),
                     problem: problem.flatten(),
                 }
@@ -203,6 +240,31 @@ impl Inner {
 
 /// (Re)start the controller task according to the current configuration.
 pub fn reconfigure(inner: &Arc<Inner>) {
+    // Learn this device's monitors for the layout editor even while input
+    // sharing is off (display enumeration may block on D-Bus).
+    if inner
+        .kvm
+        .local_displays
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+        && let Ok(rt) = tokio::runtime::Handle::try_current()
+    {
+        let inner2 = inner.clone();
+        rt.spawn(async move {
+            let probe = inner2.clone();
+            if let Ok(Ok(d)) =
+                tokio::task::spawn_blocking(move || probe.kvm.platform.displays()).await
+            {
+                *inner2
+                    .kvm
+                    .local_displays
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = d.monitors;
+                inner2.kvm_changed();
+            }
+        });
+    }
     let mut task = inner.kvm.task.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = task.take() {
         t.abort();
@@ -775,19 +837,84 @@ async fn open_link(
 
 struct Active {
     peer: DeviceId,
-    edge: Edge,
+    zone: Zone,
     cursor: VirtualCursor,
     last_ack: tokio::time::Instant,
 }
 
-fn neighbor_edges(inner: &Inner) -> Vec<(Edge, DeviceId)> {
+fn neighbor_zones(inner: &Inner) -> Vec<(Zone, DeviceId)> {
     inner
         .cfg()
         .kvm
         .neighbors
         .iter()
-        .filter_map(|n| Some((n.edge.parse().ok()?, n.device_id.parse().ok()?)))
+        .filter_map(|n| {
+            let zone = Zone {
+                edge: n.edge.parse().ok()?,
+                start: n.start,
+                end: n.end,
+            }
+            .normalized();
+            Some((zone, n.device_id.parse().ok()?))
+        })
         .collect()
+}
+
+/// Pointer settings applied to input sent to other devices.
+#[derive(Clone, Copy)]
+struct PointerTuning {
+    speed: f32,
+    scroll: f32,
+    invert: bool,
+    /// Fractional wheel clicks carried to the next event.
+    carry: (f32, f32),
+}
+
+impl PointerTuning {
+    fn from_config(c: &noosync_core::KvmConfig) -> Self {
+        Self {
+            speed: c.pointer_speed,
+            scroll: c.scroll_speed,
+            invert: c.invert_scroll,
+            carry: (0.0, 0.0),
+        }
+    }
+
+    fn motion(&self, dx: f32, dy: f32) -> (f32, f32) {
+        (dx * self.speed, dy * self.speed)
+    }
+
+    fn scroll(&mut self, ev: InputEvent) -> InputEvent {
+        let InputEvent::Scroll {
+            dx,
+            dy,
+            discrete_x,
+            discrete_y,
+        } = ev
+        else {
+            return ev;
+        };
+        let k = if self.invert {
+            -self.scroll
+        } else {
+            self.scroll
+        };
+        if (k - 1.0).abs() < f32::EPSILON {
+            return ev;
+        }
+        let (fx, fy) = (
+            discrete_x as f32 * k + self.carry.0,
+            discrete_y as f32 * k + self.carry.1,
+        );
+        let (rx, ry) = (fx.trunc(), fy.trunc());
+        self.carry = (fx - rx, fy - ry);
+        InputEvent::Scroll {
+            dx: dx * k,
+            dy: dy * k,
+            discrete_x: rx as i32,
+            discrete_y: ry as i32,
+        }
+    }
 }
 
 async fn controller(inner: Arc<Inner>) {
@@ -799,22 +926,28 @@ async fn controller(inner: Arc<Inner>) {
         });
         inner.kvm_changed();
     };
-    let neighbors = neighbor_edges(&inner);
+    let neighbors = neighbor_zones(&inner);
+    let mut tune = PointerTuning::from_config(&inner.cfg().kvm);
     let local = match inner.kvm.platform.displays() {
         Ok(d) if !d.is_empty() => d,
         Ok(_) => return fail("no displays found".into()),
         Err(e) => return fail(e.to_string()),
     };
+    *inner
+        .kvm
+        .local_displays
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = local.monitors.clone();
     let mut capture = match inner.kvm.platform.start_capture() {
         Ok(c) => c,
         Err(e) => return fail(e.to_string()),
     };
-    let edges: Vec<Edge> = neighbors.iter().map(|(e, _)| *e).collect();
+    let zones: Vec<Zone> = neighbors.iter().map(|(z, _)| *z).collect();
     if capture
         .cmd
         .send(CaptureCmd::Arm {
             desktop: local.clone(),
-            edges,
+            zones,
         })
         .await
         .is_err()
@@ -859,25 +992,27 @@ async fn controller(inner: Arc<Inner>) {
                         }
                         CaptureEvent::Failed(e) => return fail(e),
                         CaptureEvent::Activated { edge, x, y } => {
-                            let target = neighbors.iter().find(|(e, _)| *e == edge).map(|(_, p)| *p);
-                            match target.and_then(|p| links.get(&p).map(|l| (p, l))) {
-                                Some((peer, link)) => {
-                                    let fraction = local.fraction(edge, x, y);
-                                    let cursor = VirtualCursor::enter(link.desktop.clone(), edge.opposite(), fraction);
+                            let fraction = local.fraction(edge, x, y);
+                            let target = neighbors.iter().find(|(z, _)| z.edge == edge && z.contains(fraction)).copied();
+                            match target.and_then(|(z, p)| links.get(&p).map(|l| (z, p, l))) {
+                                Some((zone, peer, link)) => {
+                                    let cursor = VirtualCursor::enter(link.desktop.clone(), edge.opposite(), zone.to_peer(fraction));
                                     let (cx, cy) = cursor.position();
                                     let _ = link.out.try_send(pb::Envelope::new(Body::InputEnter(pb::InputEnter { x: cx, y: cy })));
                                     chord.reset();
-                                    active = Some(Active { peer, edge, cursor, last_ack: tokio::time::Instant::now() });
+                                    active = Some(Active { peer, zone, cursor, last_ack: tokio::time::Instant::now() });
                                     inner.kvm.update(|i| { i.state = "controlling".into(); i.controlling = Some(peer.to_string()); });
                                     inner.kvm_changed();
                                 }
                                 None => {
                                     // Not ready: give the pointer straight back.
-                                    let (rx, ry) = local.point_on_edge(edge, local.fraction(edge, x, y));
+                                    let (rx, ry) = local.point_on_edge(edge, fraction);
                                     let _ = capture.cmd.send(CaptureCmd::Release { x: rx, y: ry }).await;
-                                    inner.kvm.update(|i| i.message = Some(format!(
-                                        "The device on the {} is not ready.", edge.name())));
-                                    inner.kvm_changed();
+                                    if target.is_some() {
+                                        inner.kvm.update(|i| i.message = Some(format!(
+                                            "The device on the {} is not ready.", edge.name())));
+                                        inner.kvm_changed();
+                                    }
                                 }
                             }
                         }
@@ -891,10 +1026,9 @@ async fn controller(inner: Arc<Inner>) {
                             if let Some(a) = active.as_mut() {
                                 if chord.observe(&ev) {
                                     // Emergency release: return locally, at the edge.
-                                    let fraction = 0.5;
                                     if let Some(a) = active.take() {
                                         send_leave(&links, &a);
-                                        let (rx, ry) = local.point_on_edge(a.edge, fraction);
+                                        let (rx, ry) = local.point_on_edge(a.zone.edge, a.zone.from_peer(0.5));
                                         let _ = capture.cmd.send(CaptureCmd::Release { x: rx, y: ry }).await;
                                         set_armed(&inner);
                                     }
@@ -902,20 +1036,23 @@ async fn controller(inner: Arc<Inner>) {
                                     break;
                                 }
                                 match ev {
-                                    InputEvent::Motion { dx, dy, .. } => match a.cursor.apply(dx, dy) {
-                                        Step::Moved { x, y } => batch.push(InputEvent::Motion { dx, dy, x, y }),
+                                    InputEvent::Motion { dx, dy, .. } => match a.cursor.apply(dx * tune.speed, dy * tune.speed) {
+                                        Step::Moved { x, y } => {
+                                            let (dx, dy) = tune.motion(dx, dy);
+                                            batch.push(InputEvent::Motion { dx, dy, x, y });
+                                        }
                                         Step::Leave { fraction } => {
                                             flush(&inner, &links, a, &mut batch);
                                             if let Some(a) = active.take() {
                                                 send_leave(&links, &a);
-                                                let (rx, ry) = local.point_on_edge(a.edge, fraction);
+                                                let (rx, ry) = local.point_on_edge(a.zone.edge, a.zone.from_peer(fraction));
                                                 let _ = capture.cmd.send(CaptureCmd::Release { x: rx, y: ry }).await;
                                                 set_armed(&inner);
                                             }
                                             break;
                                         }
                                     },
-                                    other => batch.push(other),
+                                    other => batch.push(tune.scroll(other)),
                                 }
                             }
                         }
@@ -932,6 +1069,7 @@ async fn controller(inner: Arc<Inner>) {
                 Some(LinkMsg::Up(peer, link)) => {
                     tracing::info!(peer = %peer.short(), "input link ready");
                     inner.kvm.set_problem(peer, None);
+                    inner.kvm.peer_displays.lock().unwrap_or_else(|e| e.into_inner()).insert(peer, link.desktop.monitors.clone());
                     links.insert(peer, link);
                     inner.kvm_changed();
                 }
@@ -940,7 +1078,7 @@ async fn controller(inner: Arc<Inner>) {
                     inner.kvm.set_problem(peer, Some(why));
                     if active.as_ref().is_some_and(|a| a.peer == peer)
                         && let Some(a) = active.take() {
-                            let (rx, ry) = local.point_on_edge(a.edge, 0.5);
+                            let (rx, ry) = local.point_on_edge(a.zone.edge, a.zone.from_peer(0.5));
                             let _ = capture.cmd.send(CaptureCmd::Release { x: rx, y: ry }).await;
                             set_armed(&inner);
                         }

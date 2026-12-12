@@ -7,7 +7,7 @@
 use tokio::sync::mpsc;
 
 use crate::event::InputEvent;
-use crate::layout::{Desktop, Edge};
+use crate::layout::{Desktop, Edge, Zone};
 
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {
@@ -28,8 +28,8 @@ pub const CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptureCmd {
-    /// Watch the given edges of the local desktop.
-    Arm { desktop: Desktop, edges: Vec<Edge> },
+    /// Watch the given stretches of the local desktop's edges.
+    Arm { desktop: Desktop, zones: Vec<Zone> },
     /// Give the pointer back to the local desktop at `(x, y)`.
     Release { x: f32, y: f32 },
     /// Stop watching edges (keeps the OS session if possible).

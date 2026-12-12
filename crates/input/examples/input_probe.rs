@@ -139,7 +139,7 @@ async fn capture(p: &dyn Platform, edge: Edge) {
     h.cmd
         .send(CaptureCmd::Arm {
             desktop: desktop.clone(),
-            edges: vec![edge],
+            zones: vec![noosync_input::layout::Zone::full(edge)],
         })
         .await
         .unwrap();

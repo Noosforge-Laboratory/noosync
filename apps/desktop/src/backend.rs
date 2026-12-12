@@ -76,6 +76,7 @@ pub enum Command {
         place: Option<KvmPlacement>,
         unplace: Option<String>,
         clipboard: Option<bool>,
+        pointer: Option<noosync_ipc::PointerSettings>,
     },
     RemoteDecision {
         request_id: String,
@@ -509,6 +510,7 @@ async fn run_command(
             place,
             unplace,
             clipboard,
+            pointer,
         } => {
             if let ResponseData::Kvm(k) = client
                 .call(Request::KvmConfigure {
@@ -516,6 +518,7 @@ async fn run_command(
                     place,
                     unplace,
                     clipboard,
+                    pointer,
                 })
                 .await?
             {

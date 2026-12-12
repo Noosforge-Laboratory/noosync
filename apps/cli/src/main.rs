@@ -443,25 +443,50 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Kvm { action } => {
             let req = match action.unwrap_or(KvmAction::Status) {
                 KvmAction::Status => Request::KvmStatus,
-                KvmAction::On => kvm_req(Some(true), None, None, None),
-                KvmAction::Off => kvm_req(Some(false), None, None, None),
-                KvmAction::Clipboard { state } => kvm_req(None, None, None, Some(state == "on")),
-                KvmAction::Place { device, edge } => {
+                KvmAction::On => kvm_req(Some(true), None, None, None, None),
+                KvmAction::Off => kvm_req(Some(false), None, None, None, None),
+                KvmAction::Clipboard { state } => {
+                    kvm_req(None, None, None, Some(state == "on"), None)
+                }
+                KvmAction::Place {
+                    device,
+                    edge,
+                    from,
+                    to,
+                } => {
                     let d = resolve_device(&client, &device).await?;
                     kvm_req(
                         None,
                         Some(noosync_ipc::KvmPlacement {
                             device_id: d.device_id,
                             edge,
+                            start: Some(from / 100.0),
+                            end: Some(to / 100.0),
                         }),
+                        None,
                         None,
                         None,
                     )
                 }
                 KvmAction::Unplace { device } => {
                     let d = resolve_device(&client, &device).await?;
-                    kvm_req(None, None, Some(d.device_id), None)
+                    kvm_req(None, None, Some(d.device_id), None, None)
                 }
+                KvmAction::Pointer {
+                    speed,
+                    scroll,
+                    invert,
+                } => kvm_req(
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(noosync_ipc::PointerSettings {
+                        speed,
+                        scroll_speed: scroll,
+                        invert_scroll: invert.map(|v| v == "on"),
+                    }),
+                ),
             };
             let ResponseData::Kvm(k) = client.call(req).await? else {
                 bail!("unexpected reply")
@@ -661,11 +686,30 @@ enum KvmAction {
     On,
     /// Stop input sharing.
     Off,
-    /// Put a paired device beyond an edge of this screen.
+    /// Put a paired device beyond an edge of this screen. `--from`/`--to`
+    /// limit it to part of the edge (percent), so two devices can share one.
     Place {
         device: String,
         #[arg(value_parser = ["left", "right", "top", "bottom"])]
         edge: String,
+        /// Where along the edge the device starts, in percent (top/left = 0).
+        #[arg(long, default_value_t = 0.0)]
+        from: f32,
+        /// Where along the edge the device ends, in percent.
+        #[arg(long, default_value_t = 100.0)]
+        to: f32,
+    },
+    /// Pointer settings used on other devices.
+    Pointer {
+        /// Pointer speed multiplier (0.1-10).
+        #[arg(long)]
+        speed: Option<f32>,
+        /// Scroll multiplier (0.1-10).
+        #[arg(long)]
+        scroll: Option<f32>,
+        /// Reverse scrolling on other devices.
+        #[arg(long, value_parser = ["on", "off"])]
+        invert: Option<String>,
     },
     /// Remove a device from the layout.
     Unplace { device: String },
@@ -742,6 +786,21 @@ fn print_kvm(k: &noosync_ipc::KvmInfo) {
         if k.supported { "" } else { " (not supported)" }
     );
     println!("Clipboard      {}", if k.clipboard { "on" } else { "off" });
+    println!(
+        "Pointer        speed {:.2}x, scroll {:.2}x{}",
+        k.pointer_speed,
+        k.scroll_speed,
+        if k.invert_scroll { ", inverted" } else { "" }
+    );
+    let rects = |d: &[noosync_ipc::ScreenRect]| {
+        d.iter()
+            .map(|r| format!("{}x{} at {},{}", r.w, r.h, r.x, r.y))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    if !k.displays.is_empty() {
+        println!("Displays       {}", rects(&k.displays));
+    }
     if let Some(c) = &k.controlling {
         println!("Controlling    {}", short(c));
     }
@@ -754,12 +813,20 @@ fn print_kvm(k: &noosync_ipc::KvmInfo) {
         } else {
             n.problem.clone().unwrap_or_else(|| "connecting".into())
         };
+        let part = if n.start <= 0.0 && n.end >= 1.0 {
+            String::new()
+        } else {
+            format!(" {:.0}-{:.0}%", n.start * 100.0, n.end * 100.0)
+        };
         println!(
-            "{:<6} {:<8} {:<24} {st}",
+            "{:<6}{part} {:<8} {:<24} {st}",
             n.edge,
             short(&n.device_id),
             n.name
         );
+        if !n.displays.is_empty() {
+            println!("       displays {}", rects(&n.displays));
+        }
     }
     if k.neighbors.is_empty() {
         println!("No neighbours. Add one: noosync kvm place <device> right");
@@ -819,12 +886,14 @@ fn kvm_req(
     place: Option<noosync_ipc::KvmPlacement>,
     unplace: Option<String>,
     clipboard: Option<bool>,
+    pointer: Option<noosync_ipc::PointerSettings>,
 ) -> Request {
     Request::KvmConfigure {
         enabled,
         place,
         unplace,
         clipboard,
+        pointer,
     }
 }
 

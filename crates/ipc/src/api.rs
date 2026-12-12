@@ -87,6 +87,9 @@ pub enum Request {
         unplace: Option<String>,
         #[serde(default)]
         clipboard: Option<bool>,
+        /// Pointer settings applied on other devices.
+        #[serde(default)]
+        pointer: Option<PointerSettings>,
     },
     /// Remote desktop state (sessions hosted and viewed, pending requests).
     RemoteStatus,
@@ -158,10 +161,34 @@ pub enum ResponseData {
     Remote(RemoteInfo),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KvmPlacement {
     pub device_id: String,
     pub edge: String,
+    /// Stretch of the edge (fractions 0..1); whole edge when omitted.
+    #[serde(default)]
+    pub start: Option<f32>,
+    #[serde(default)]
+    pub end: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct PointerSettings {
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub scroll_speed: Option<f32>,
+    #[serde(default)]
+    pub invert_scroll: Option<bool>,
+}
+
+/// A monitor in desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScreenRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -169,6 +196,13 @@ pub struct KvmNeighborInfo {
     pub device_id: String,
     pub name: String,
     pub edge: String,
+    #[serde(default)]
+    pub start: f32,
+    #[serde(default = "one")]
+    pub end: f32,
+    /// The device's monitors, once a link to it has been up.
+    #[serde(default)]
+    pub displays: Vec<ScreenRect>,
     /// A link to the device is up and it accepted input from this one.
     pub ready: bool,
     /// Why the link is not up, if known (offline, permission missing, ...).
@@ -195,6 +229,19 @@ pub struct KvmInfo {
     pub rtt_p50_ms: Option<f64>,
     pub rtt_p95_ms: Option<f64>,
     pub rtt_samples: u32,
+    /// This device's monitors.
+    #[serde(default)]
+    pub displays: Vec<ScreenRect>,
+    #[serde(default = "one")]
+    pub pointer_speed: f32,
+    #[serde(default = "one")]
+    pub scroll_speed: f32,
+    #[serde(default)]
+    pub invert_scroll: bool,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

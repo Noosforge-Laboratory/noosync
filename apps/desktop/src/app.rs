@@ -44,6 +44,8 @@ pub struct UiState {
     pub audit_loaded: bool,
     /// A screen asked to open a viewer: (device id, name, control).
     pub open_viewer: Option<(String, String, bool)>,
+    /// A device being dragged in the layout editor.
+    pub layout_drag: Option<crate::layout_editor::LayoutDrag>,
 }
 
 pub struct NoosyncApp {

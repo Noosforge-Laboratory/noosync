@@ -45,7 +45,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::backend::*;
 use crate::event::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, InputEvent};
 use crate::keymap;
-use crate::layout::{Desktop, Edge, Rect};
+use crate::layout::{Desktop, Rect, Zone};
 
 /// Marks input we inject so our own capture hooks ignore it.
 const MAGIC: usize = 0x4E4F_4F53; // "NOOS"
@@ -277,7 +277,7 @@ struct CapState {
     generation: u64,
     tx: mpsc::Sender<CaptureEvent>,
     desktop: Desktop,
-    edges: Vec<Edge>,
+    zones: Vec<Zone>,
     active: bool,
     /// Where the cursor is parked while captured; deltas are measured from it.
     anchor: (i32, i32),
@@ -301,7 +301,7 @@ fn start_capture_threads(
         generation,
         tx: etx.clone(),
         desktop: Desktop::default(),
-        edges: Vec::new(),
+        zones: Vec::new(),
         active: false,
         anchor: (0, 0),
         wheel_y: 0,
@@ -344,9 +344,9 @@ fn start_capture_threads(
                 break;
             };
             match cmd {
-                CaptureCmd::Arm { desktop, edges } => {
+                CaptureCmd::Arm { desktop, zones } => {
                     st.desktop = desktop;
-                    st.edges = edges;
+                    st.zones = zones;
                     let _ = etx.try_send(CaptureEvent::Armed);
                 }
                 CaptureCmd::Release { x, y } => {
@@ -357,7 +357,7 @@ fn start_capture_threads(
                     }
                 }
                 CaptureCmd::Disarm => {
-                    st.edges.clear();
+                    st.zones.clear();
                     st.active = false;
                 }
             }
@@ -389,19 +389,29 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
+/// `NOOSYNC_INPUT_TRACE=1`: print what the hook sees near the edges.
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NOOSYNC_INPUT_TRACE").is_some())
+}
+
 fn on_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
-    let mut g = CAPTURE.lock().ok()?;
+    let mut g = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     let st = g.as_mut()?;
     let POINT { x, y } = info.pt;
     if !st.active {
         if msg != WM_MOUSEMOVE {
             return None;
         }
-        let edge = st
-            .edges
-            .iter()
-            .copied()
-            .find(|e| st.desktop.at_edge(*e, x as f32, y as f32))?;
+        if trace_on() && (x <= 1 || y <= 1 || x >= 1900) {
+            eprintln!(
+                "noosync-input trace: move at ({x}, {y}) zones={:?} monitors={:?} hit={:?}",
+                st.zones,
+                st.desktop.monitors,
+                st.desktop.zone_at(&st.zones, x as f32, y as f32)
+            );
+        }
+        let edge = st.desktop.zone_at(&st.zones, x as f32, y as f32)?.edge;
         // Park the cursor in the middle of its monitor so deltas never clip.
         let mon = st
             .desktop
@@ -497,7 +507,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 fn on_key(info: &KBDLLHOOKSTRUCT) -> Option<LRESULT> {
-    let mut g = CAPTURE.lock().ok()?;
+    let mut g = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     let st = g.as_mut()?;
     if !st.active {
         return None;

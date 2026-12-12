@@ -94,6 +94,57 @@ pub struct Barrier {
     pub y2: i32,
 }
 
+/// A stretch of one desktop edge that leads to a neighbour: `start..end`
+/// are fractions (0..1) of the desktop's extent along that edge. Several
+/// zones on one edge let two devices share it (top half / bottom half).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Zone {
+    pub edge: Edge,
+    pub start: f32,
+    pub end: f32,
+}
+
+impl Zone {
+    /// The whole edge.
+    pub const fn full(edge: Edge) -> Self {
+        Self {
+            edge,
+            start: 0.0,
+            end: 1.0,
+        }
+    }
+
+    /// Clamped and ordered; a degenerate range becomes the whole edge.
+    pub fn normalized(self) -> Self {
+        let (a, b) = (self.start.clamp(0.0, 1.0), self.end.clamp(0.0, 1.0));
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if !start.is_finite() || !end.is_finite() || end - start < 0.01 {
+            return Self::full(self.edge);
+        }
+        Self {
+            edge: self.edge,
+            start,
+            end,
+        }
+    }
+
+    /// Whether `fraction` along the edge falls in this zone (half a percent
+    /// of slack so rounding at a shared boundary never drops a crossing).
+    pub fn contains(&self, fraction: f32) -> bool {
+        fraction >= self.start - 0.005 && fraction <= self.end + 0.005
+    }
+
+    /// Local edge fraction -> fraction along the neighbour's whole edge.
+    pub fn to_peer(&self, fraction: f32) -> f32 {
+        ((fraction - self.start) / (self.end - self.start).max(1e-3)).clamp(0.0, 1.0)
+    }
+
+    /// Fraction along the neighbour's edge -> local edge fraction.
+    pub fn from_peer(&self, fraction: f32) -> f32 {
+        self.start + fraction.clamp(0.0, 1.0) * (self.end - self.start)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Desktop {
     pub monitors: Vec<Rect>,
@@ -170,6 +221,49 @@ impl Desktop {
                 },
             })
             .collect()
+    }
+
+    /// Barriers for `zone`: the edge's barriers cut to the zone's stretch.
+    pub fn zone_barriers(&self, zone: &Zone) -> Vec<Barrier> {
+        let Some(b) = self.bounds() else {
+            return Vec::new();
+        };
+        let z = zone.normalized();
+        let (lo, hi) = if z.edge.horizontal() {
+            let span = b.h as f32;
+            (
+                b.y + (z.start * span).floor() as i32,
+                b.y + (z.end * span).ceil() as i32 - 1,
+            )
+        } else {
+            let span = b.w as f32;
+            (
+                b.x + (z.start * span).floor() as i32,
+                b.x + (z.end * span).ceil() as i32 - 1,
+            )
+        };
+        self.barriers(z.edge)
+            .into_iter()
+            .filter_map(|mut bar| {
+                if z.edge.horizontal() {
+                    bar.y1 = bar.y1.max(lo);
+                    bar.y2 = bar.y2.min(hi);
+                    (bar.y1 <= bar.y2).then_some(bar)
+                } else {
+                    bar.x1 = bar.x1.max(lo);
+                    bar.x2 = bar.x2.min(hi);
+                    (bar.x1 <= bar.x2).then_some(bar)
+                }
+            })
+            .collect()
+    }
+
+    /// The first zone whose stretch of edge the cursor at `(x, y)` is on.
+    pub fn zone_at(&self, zones: &[Zone], x: f32, y: f32) -> Option<Zone> {
+        zones
+            .iter()
+            .find(|z| self.at_edge(z.edge, x, y) && z.contains(self.fraction(z.edge, x, y)))
+            .copied()
     }
 
     /// True if a cursor at `(x, y)` sits on the outer line of `edge`, at a
@@ -403,5 +497,55 @@ mod tests {
         assert_eq!("above".parse::<Edge>(), Ok(Edge::Top));
         assert!("diagonal".parse::<Edge>().is_err());
         assert_eq!(Edge::Left.opposite(), Edge::Right);
+    }
+
+    #[test]
+    fn zones_split_an_edge_between_devices() {
+        let d = Desktop::new(vec![Rect::new(0, 0, 1920, 1080)]);
+        let top = Zone {
+            edge: Edge::Right,
+            start: 0.0,
+            end: 0.5,
+        };
+        let bottom = Zone {
+            edge: Edge::Right,
+            start: 0.5,
+            end: 1.0,
+        };
+        let zones = [top, bottom];
+        assert_eq!(d.zone_at(&zones, 1919.0, 100.0), Some(top));
+        assert_eq!(d.zone_at(&zones, 1919.0, 900.0), Some(bottom));
+        assert_eq!(d.zone_at(&zones, 1000.0, 900.0), None);
+        let bars = d.zone_barriers(&bottom);
+        assert_eq!(bars.len(), 1);
+        assert_eq!((bars[0].y1, bars[0].y2, bars[0].x1), (540, 1079, 1920));
+        // Entering at the middle of the bottom zone lands mid-edge on the peer.
+        assert!((bottom.to_peer(0.75) - 0.5).abs() < 1e-6);
+        assert!((bottom.from_peer(0.5) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zone_normalizes_bad_ranges() {
+        let z = Zone {
+            edge: Edge::Top,
+            start: 0.8,
+            end: 0.2,
+        }
+        .normalized();
+        assert_eq!((z.start, z.end), (0.2, 0.8));
+        let z = Zone {
+            edge: Edge::Top,
+            start: 0.5,
+            end: 0.5,
+        }
+        .normalized();
+        assert_eq!((z.start, z.end), (0.0, 1.0));
+        let z = Zone {
+            edge: Edge::Top,
+            start: f32::NAN,
+            end: 0.5,
+        }
+        .normalized();
+        assert_eq!((z.start, z.end), (0.0, 1.0));
     }
 }

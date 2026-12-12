@@ -164,8 +164,9 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             place,
             unplace,
             clipboard,
+            pointer,
         } => {
-            configure_kvm(inner, enabled, place, unplace, clipboard)?;
+            configure_kvm(inner, enabled, place, unplace, clipboard, pointer)?;
             ResponseData::Kvm(inner.kvm_info())
         }
         Request::Ping { device_id } => {
@@ -374,6 +375,7 @@ fn configure_kvm(
     place: Option<noosync_ipc::KvmPlacement>,
     unplace: Option<String>,
     clipboard: Option<bool>,
+    pointer: Option<noosync_ipc::PointerSettings>,
 ) -> Result<(), AgentError> {
     if let Some(p) = &place {
         let id = parse_id(&p.device_id)?;
@@ -398,10 +400,24 @@ fn configure_kvm(
         }
         if let Some(p) = place {
             let id = parse_id(&p.device_id)?;
+            cfg.kvm.neighbors.retain(|n| n.device_id != id.to_string());
             cfg.kvm.neighbors.push(noosync_core::KvmNeighbor {
                 device_id: id.to_string(),
                 edge: p.edge,
+                start: p.start.unwrap_or(0.0),
+                end: p.end.unwrap_or(1.0),
             });
+        }
+        if let Some(pt) = pointer {
+            if let Some(v) = pt.speed {
+                cfg.kvm.pointer_speed = v;
+            }
+            if let Some(v) = pt.scroll_speed {
+                cfg.kvm.scroll_speed = v;
+            }
+            if let Some(v) = pt.invert_scroll {
+                cfg.kvm.invert_scroll = v;
+            }
         }
         cfg.kvm = std::mem::take(&mut cfg.kvm).sanitized();
         cfg.save(&inner.paths.config_file())?;

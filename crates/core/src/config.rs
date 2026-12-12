@@ -78,13 +78,29 @@ pub struct KvmConfig {
     pub clipboard: bool,
     /// Largest clipboard text sent or accepted, in bytes.
     pub clipboard_max_bytes: usize,
+    /// Pointer speed on other devices, as a multiple of the local motion.
+    pub pointer_speed: f32,
+    /// Scroll amount on other devices, as a multiple of the local wheel.
+    pub scroll_speed: f32,
+    /// Reverse the scroll direction on other devices ("natural" scrolling).
+    pub invert_scroll: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KvmNeighbor {
     pub device_id: String,
     /// `left`, `right`, `top` or `bottom`.
     pub edge: String,
+    /// Stretch of that edge leading to the device, as fractions 0..1 of the
+    /// desktop's extent along it. Defaults to the whole edge.
+    #[serde(default)]
+    pub start: f32,
+    #[serde(default = "one")]
+    pub end: f32,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 impl Default for KvmConfig {
@@ -94,6 +110,9 @@ impl Default for KvmConfig {
             neighbors: Vec::new(),
             clipboard: true,
             clipboard_max_bytes: 1024 * 1024,
+            pointer_speed: 1.0,
+            scroll_speed: 1.0,
+            invert_scroll: false,
         }
     }
 }
@@ -101,16 +120,26 @@ impl Default for KvmConfig {
 impl KvmConfig {
     pub fn sanitized(mut self) -> Self {
         self.clipboard_max_bytes = self.clipboard_max_bytes.clamp(1024, 16 * 1024 * 1024);
+        let finite =
+            |v: f32, d: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        self.pointer_speed = finite(self.pointer_speed, 1.0, 0.1, 10.0);
+        self.scroll_speed = finite(self.scroll_speed, 1.0, 0.1, 10.0);
         for n in &mut self.neighbors {
             n.edge = n.edge.trim().to_ascii_lowercase();
+            let (a, b) = (finite(n.start, 0.0, 0.0, 1.0), finite(n.end, 1.0, 0.0, 1.0));
+            (n.start, n.end) = if a <= b { (a, b) } else { (b, a) };
+            if n.end - n.start < 0.05 {
+                (n.start, n.end) = (0.0, 1.0);
+            }
         }
-        // One device per edge, one edge per device (last entry wins).
+        // One place per device; devices on one edge must not overlap
+        // (last entry wins).
         let mut seen: Vec<KvmNeighbor> = Vec::new();
         for n in self.neighbors.into_iter().rev() {
-            if !seen
-                .iter()
-                .any(|s| s.edge == n.edge || s.device_id == n.device_id)
-            {
+            if !seen.iter().any(|s| {
+                s.device_id == n.device_id
+                    || (s.edge == n.edge && n.start < s.end - 0.001 && s.start < n.end - 0.001)
+            }) {
                 seen.push(n);
             }
         }

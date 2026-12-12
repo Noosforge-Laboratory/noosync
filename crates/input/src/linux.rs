@@ -259,7 +259,7 @@ async fn capture_main(
         tokio::select! {
             cmd = cmds.recv() => match cmd {
                 None => break,
-                Some(CaptureCmd::Arm { desktop: _, edges }) => {
+                Some(CaptureCmd::Arm { desktop: _, zones: wanted }) => {
                     let zones = ic.zones(&session, Default::default()).await?.response()?;
                     zones_desktop = Desktop::new(
                         zones
@@ -270,8 +270,9 @@ async fn capture_main(
                     );
                     barriers.clear();
                     let mut list = Vec::new();
-                    for edge in edges {
-                        for b in zones_desktop.barriers(edge) {
+                    for zone in wanted {
+                        let edge = zone.edge;
+                        for b in zones_desktop.zone_barriers(&zone) {
                             let id = u32::try_from(list.len() + 1).unwrap_or(u32::MAX);
                             if let Some(bid) = BarrierID::new(id) {
                                 barriers.insert(id, edge);

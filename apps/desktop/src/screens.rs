@@ -335,7 +335,7 @@ fn permission_toggle(
     }
 }
 
-pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, _ui_state: &mut UiState) {
+pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut UiState) {
     section_title(
         ui,
         "Workspace",
@@ -406,6 +406,7 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, _ui_state: &mu
                     place: None,
                     unplace: None,
                     clipboard: None,
+                    pointer: None,
                 });
             }
             let mut clip = k.clipboard;
@@ -421,6 +422,7 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, _ui_state: &mu
                     place: None,
                     unplace: None,
                     clipboard: Some(clip),
+                    pointer: None,
                 });
             }
         });
@@ -463,91 +465,62 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, _ui_state: &mu
     let paired: Vec<&DeviceEntry> = s.devices.iter().filter(|d| d.trusted).collect();
     card(ui, |ui| {
         ui.label(RichText::new("Layout").strong());
-        ui.label(RichText::new("Choose which device sits beyond each edge of this screen.").weak());
+        ui.label(
+            RichText::new(
+                "Drag devices onto any edge of this computer. A device can take part of an edge, so two can share one.",
+            )
+            .weak(),
+        );
         ui.add_space(6.0);
-        let slot = |ui: &mut egui::Ui, edge: &str| {
-            let current = k.neighbors.iter().find(|n| n.edge == edge);
-            let label = current.map_or_else(|| "Nothing".to_string(), |n| n.name.clone());
-            ui.vertical_centered(|ui| {
-                egui::ComboBox::from_id_salt(("edge", edge))
-                    .selected_text(label)
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(current.is_none(), "Nothing").clicked()
-                            && let Some(n) = current
-                        {
-                            backend.send(Command::Kvm {
-                                enabled: None,
-                                place: None,
-                                unplace: Some(n.device_id.clone()),
-                                clipboard: None,
-                            });
-                        }
-                        for d in &paired {
-                            let sel = current.is_some_and(|n| n.device_id == d.device_id);
-                            if ui.selectable_label(sel, &d.name).clicked() && !sel {
-                                backend.send(Command::Kvm {
-                                    enabled: None,
-                                    place: Some(noosync_ipc::KvmPlacement {
-                                        device_id: d.device_id.clone(),
-                                        edge: edge.to_string(),
-                                    }),
-                                    unplace: None,
-                                    clipboard: None,
-                                });
-                            }
-                        }
-                    });
-                if let Some(n) = current {
-                    let (c, t) = if n.ready {
-                        (theme::OK, "ready".to_string())
-                    } else {
-                        (
-                            theme::WARN,
-                            n.problem.clone().unwrap_or_else(|| "connecting…".into()),
-                        )
-                    };
-                    ui.label(RichText::new(t).small().color(c));
-                }
-            });
-        };
-        egui::Grid::new("kvm-layout")
-            .num_columns(3)
-            .spacing([12.0, 12.0])
-            .min_col_width(170.0)
+        crate::layout_editor::layout_editor(ui, k, &paired, backend, &mut ui_state.layout_drag);
+    });
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        ui.label(RichText::new("Pointer on other devices").strong());
+        let mut speed = k.pointer_speed;
+        let mut scroll = k.scroll_speed;
+        let mut invert = k.invert_scroll;
+        let mut changed = false;
+        egui::Grid::new("kvm-pointer")
+            .num_columns(2)
+            .spacing([16.0, 6.0])
             .show(ui, |ui| {
-                ui.label("");
-                slot(ui, "top");
-                ui.label("");
+                ui.label("Pointer speed");
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut speed, 0.25..=4.0)
+                            .logarithmic(true)
+                            .suffix("×"),
+                    )
+                    .drag_stopped();
                 ui.end_row();
-                slot(ui, "left");
-                ui.vertical_centered(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(160.0, 90.0), egui::Sense::hover());
-                    ui.painter().rect(
-                        rect,
-                        6.0,
-                        theme::ACCENT.linear_multiply(0.25),
-                        egui::Stroke::new(1.5, theme::ACCENT),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "This computer",
-                        egui::FontId::proportional(14.0),
-                        ui.visuals().strong_text_color(),
-                    );
-                });
-                slot(ui, "right");
+                ui.label("Scroll speed");
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut scroll, 0.25..=4.0)
+                            .logarithmic(true)
+                            .suffix("×"),
+                    )
+                    .drag_stopped();
                 ui.end_row();
                 ui.label("");
-                slot(ui, "bottom");
-                ui.label("");
+                changed |= ui
+                    .checkbox(&mut invert, "Reverse scrolling (natural)")
+                    .changed();
                 ui.end_row();
             });
-        if paired.is_empty() {
-            ui.label(RichText::new("Pair a device first (Devices).").weak());
+        if changed {
+            backend.send(Command::Kvm {
+                enabled: None,
+                place: None,
+                unplace: None,
+                clipboard: None,
+                pointer: Some(noosync_ipc::PointerSettings {
+                    speed: Some(speed),
+                    scroll_speed: Some(scroll),
+                    invert_scroll: Some(invert),
+                }),
+            });
         }
     });
     ui.add_space(8.0);

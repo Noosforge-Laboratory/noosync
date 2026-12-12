@@ -78,9 +78,12 @@ impl Node {
             place: place.map(|(n, e)| KvmPlacement {
                 device_id: n.id(),
                 edge: e.name().into(),
+                start: None,
+                end: None,
             }),
             unplace: None,
             clipboard: None,
+            pointer: None,
         })
         .await;
     }
@@ -178,7 +181,9 @@ fn motion(dx: f32, dy: f32) -> CaptureEvent {
 async fn armed(a: &Node, edge: Edge) -> OsSide<CaptureCmd, CaptureEvent> {
     let mut cap = MockOs::take(&a.os.capture).await;
     match recv(&mut cap.0).await {
-        CaptureCmd::Arm { edges, .. } => assert_eq!(edges, vec![edge]),
+        CaptureCmd::Arm { zones, .. } => {
+            assert_eq!(zones, vec![noosync_input::layout::Zone::full(edge)])
+        }
         other => panic!("{other:?}"),
     }
     cap.1.send(CaptureEvent::Armed).await.unwrap();
