@@ -102,6 +102,12 @@ pub enum Request {
     RemoteDisconnect {
         device_id: String,
     },
+    AudioStatus,
+    /// Play (or stop playing) a device's sound on this computer.
+    AudioListen {
+        device_id: String,
+        on: bool,
+    },
     /// Offer a link (http/https) to a paired device.
     SendLink {
         device_id: String,
@@ -152,6 +158,7 @@ pub enum ResponseData {
     Links {
         links: Vec<LinkInfo>,
     },
+    Audio(AudioInfo),
     Status(StatusInfo),
     Devices {
         devices: Vec<DeviceEntry>,
@@ -196,6 +203,28 @@ pub struct PointerSettings {
     pub scroll_speed: Option<f32>,
     #[serde(default)]
     pub invert_scroll: Option<bool>,
+}
+
+/// Sound sharing state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioInfo {
+    /// `pipewire`, `wasapi`, `test-tone` or `unsupported`.
+    pub backend: String,
+    pub supported: bool,
+    /// Devices whose sound plays here.
+    pub listening: Vec<AudioPeer>,
+    /// Devices hearing this computer's sound.
+    pub serving: Vec<AudioPeer>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioPeer {
+    pub device_id: String,
+    pub name: String,
+    /// `connecting`, `playing`, `streaming` or a problem.
+    pub state: String,
+    /// Listening side: audio waiting to be played.
+    pub buffered_ms: f32,
 }
 
 /// A link received from another device. Never opened automatically.
@@ -431,6 +460,7 @@ pub enum Event {
     DevicesChanged,
     /// Another device offered a link.
     LinkReceived(LinkInfo),
+    AudioChanged(AudioInfo),
     PairRequested(PairPrompt),
     PairFinished {
         pair_id: String,

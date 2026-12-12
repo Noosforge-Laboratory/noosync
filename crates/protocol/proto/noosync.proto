@@ -40,6 +40,10 @@ message Envelope {
     RemoteEnd remote_end = 67;
     LinkShare link_share = 70;
     LinkAck link_ack = 71;
+    AudioOpen audio_open = 80;
+    AudioAccept audio_accept = 81;
+    AudioChunk audio_chunk = 82;
+    AudioEnd audio_end = 83;
   }
 }
 
@@ -50,6 +54,9 @@ message DeviceInfo {
   string platform = 3;
   // Bitmask of features this device implements (see permissions crate).
   uint32 features = 4;
+  // Where this device can be reached ("ip:port"): every LAN and VPN
+  // (e.g. Tailscale) address, so a peer can still reach it on another network.
+  repeated string addresses = 5;
 }
 
 // Opens a pairing stream. Allowed from untrusted devices.
@@ -135,6 +142,26 @@ message LinkShare {
 }
 
 message LinkAck {}
+
+// Ask to hear the peer's audio output. Needs AUDIO on the peer.
+message AudioOpen {}
+
+// PCM format of the chunks that follow (s16le interleaved).
+message AudioAccept {
+  uint32 rate = 1;
+  uint32 channels = 2;
+  string backend = 3;
+}
+
+message AudioChunk {
+  bytes pcm = 1;
+  uint64 seq = 2;
+  uint64 capture_us = 3;
+}
+
+message AudioEnd {
+  string reason = 1;
+}
 
 message Ping {
   uint64 nonce = 1;

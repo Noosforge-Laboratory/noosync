@@ -8,6 +8,7 @@
 //! Feature modules are started on demand: nothing transfer-related runs
 //! until a transfer is requested or offered.
 
+mod audio;
 mod connections;
 mod error;
 mod handler;
@@ -111,6 +112,7 @@ pub(crate) struct Inner {
     pub kvm: kvm::KvmState,
     pub remote: remote::RemoteState,
     pub links: links::LinkStore,
+    pub audio: audio::AudioState,
     pub progress: progress::ProgressRegistry,
     pub discovery: Mutex<Option<Discovery>>,
     pub started: Instant,
@@ -163,6 +165,7 @@ impl Agent {
             kvm: kvm::KvmState::new(input_platform),
             remote: remote::RemoteState::new(screen_platform),
             links: links::LinkStore::default(),
+            audio: audio::AudioState::new(noosync_audio::platform()),
             progress: progress::ProgressRegistry::default(),
             discovery: Mutex::default(),
             started: Instant::now(),
@@ -182,6 +185,7 @@ impl Agent {
         }
         transfers::resume_interrupted(&agent.inner);
         kvm::reconfigure(&agent.inner);
+        audio::resume(&agent.inner);
         Ok(agent)
     }
 
@@ -308,7 +312,36 @@ impl Inner {
             agent_version: noosync_core::VERSION.to_string(),
             platform: noosync_protocol::current_platform().to_string(),
             features: noosync_permissions::Capability::Transfer.bit(),
+            addresses: self.reachable_addresses(),
         }
+    }
+
+    /// Every non-loopback address of this machine with the QUIC port: LAN,
+    /// Tailscale (100.64.0.0/10) and other VPNs.
+    pub fn reachable_addresses(&self) -> Vec<String> {
+        let Ok(port) = self.endpoint.local_addr().map(|a| a.port()) else {
+            return Vec::new();
+        };
+        let Ok(ifs) = if_addrs::get_if_addrs() else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = ifs
+            .iter()
+            .map(|i| i.ip())
+            .filter(|ip| match ip {
+                std::net::IpAddr::V4(v4) => {
+                    !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified()
+                }
+                // The Windows agent binds IPv4 only; elsewhere keep global v6.
+                std::net::IpAddr::V6(v6) => {
+                    !cfg!(windows) && !v6.is_loopback() && (v6.segments()[0] & 0xe000) == 0x2000
+                }
+            })
+            .map(|ip| std::net::SocketAddr::new(ip, port).to_string())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     pub fn start_discovery(self: &Arc<Self>) -> Result<(), AgentError> {

@@ -1,0 +1,23 @@
+[package]
+name = "noosync-audio"
+description = "System audio capture and playback for Noosync (PipeWire on Linux, WASAPI on Windows)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+cpal = "0.18"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

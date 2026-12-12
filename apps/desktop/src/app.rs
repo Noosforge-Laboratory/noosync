@@ -48,6 +48,8 @@ pub struct UiState {
     pub layout_drag: Option<crate::layout_editor::LayoutDrag>,
     /// "Send link" box: device id and the text typed so far.
     pub link_edit: Option<(String, String)>,
+    /// Devices whose sound plays here (for the device cards).
+    pub audio_listening: Vec<String>,
 }
 
 pub struct NoosyncApp {
@@ -217,6 +219,62 @@ impl eframe::App for NoosyncApp {
                                 });
                             });
                         ui.add_space(8.0);
+                    }
+                }
+                // Who hears this computer, and whose sound plays here.
+                if let Some(a) = &s.audio {
+                    for p in &a.serving {
+                        components::card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "🔊 {} is hearing this computer's sound.",
+                                        p.name
+                                    ))
+                                    .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Stop and block").clicked() {
+                                            self.backend.send(Command::SetCapability {
+                                                device_id: p.device_id.clone(),
+                                                capability: "AUDIO".into(),
+                                                on: false,
+                                            });
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+                    for p in &a.listening {
+                        components::card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let st = if p.state == "playing" {
+                                    format!("playing ({:.0} ms buffered)", p.buffered_ms)
+                                } else {
+                                    p.state.clone()
+                                };
+                                ui.label(
+                                    RichText::new(format!("🔈 Sound from {}: {st}", p.name))
+                                        .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Stop").clicked() {
+                                            self.backend.send(Command::AudioListen {
+                                                device_id: p.device_id.clone(),
+                                                on: false,
+                                            });
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
                     }
                 }
                 // Links other devices sent: shown, never opened on their own.

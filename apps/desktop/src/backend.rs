@@ -28,6 +28,7 @@ pub struct State {
     pub notices: Vec<Notice>,
     /// Links other devices offered; shown until opened or dismissed.
     pub links: Vec<noosync_ipc::LinkInfo>,
+    pub audio: Option<noosync_ipc::AudioInfo>,
     pub busy: bool,
 }
 
@@ -90,6 +91,10 @@ pub enum Command {
     },
     DismissLink {
         id: String,
+    },
+    AudioListen {
+        device_id: String,
+        on: bool,
     },
     RemoteDisconnect(String),
     RemoteConfigure {
@@ -247,7 +252,11 @@ async fn refresh_all(client: &Client, state: &Mutex<State>) -> Result<(), noosyn
     let kvm = client.call(Request::KvmStatus).await?;
     let remote = client.call(Request::RemoteStatus).await?;
     let links = client.call(Request::Links).await?;
+    let audio = client.call(Request::AudioStatus).await?;
     let mut s = lock(state);
+    if let ResponseData::Audio(a) = audio {
+        s.audio = Some(a);
+    }
     if let ResponseData::Links { links: l } = links {
         s.links = l;
     }
@@ -332,6 +341,7 @@ async fn handle_event(
 ) -> Result<(), noosync_ipc::IpcError> {
     match ev {
         Event::DevicesChanged => refresh_devices(client, state).await?,
+        Event::AudioChanged(a) => lock(state).audio = Some(a),
         Event::LinkReceived(l) => {
             let mut s = lock(state);
             s.links.retain(|x| x.id != l.id);
@@ -474,6 +484,13 @@ async fn run_command(
                 error: false,
                 at: std::time::Instant::now(),
             });
+        }
+        Command::AudioListen { device_id, on } => {
+            if let ResponseData::Audio(a) =
+                client.call(Request::AudioListen { device_id, on }).await?
+            {
+                lock(state).audio = Some(a);
+            }
         }
         Command::DismissLink { id } => {
             lock(state).links.retain(|l| l.id != id);

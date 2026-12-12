@@ -11,6 +11,7 @@ members = [
     "crates/transfer",
     "crates/input",
     "crates/screen",
+    "crates/audio",
     "crates/ipc",
     "crates/agent",
     "apps/cli",
@@ -26,6 +27,7 @@ default-members = [
     "crates/transfer",
     "crates/input",
     "crates/screen",
+    "crates/audio",
     "crates/ipc",
     "crates/agent",
     "apps/cli",
@@ -51,6 +53,7 @@ noosync-network = { path = "crates/network" }
 noosync-transfer = { path = "crates/transfer" }
 noosync-input = { path = "crates/input" }
 noosync-screen = { path = "crates/screen" }
+noosync-audio = { path = "crates/audio" }
 noosync-ipc = { path = "crates/ipc" }
 
 # external

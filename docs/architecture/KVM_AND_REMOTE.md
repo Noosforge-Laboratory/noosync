@@ -33,6 +33,18 @@ released.
 ## Links ("send this tab")
 `noosync link <device> <url>`, or "Send link…" on a device in the app. The receiver needs to have granted `TRANSFER`. Only `http(s)` URLs without whitespace or control characters, at most 4 KiB, are accepted. The receiver **only shows** the link (app banner with Open / Copy / Dismiss; `noosync links`). Nothing is opened automatically. The newest 50 are kept in memory, and sending and receiving are audited.
 
+## Sound ("play its sound here")
+`noosync audio listen <device>`, or "Play its sound here" on a device in the app. The source device must grant `AUDIO` ("Hear my sound"). The source captures its own speaker output: on Linux, a PipeWire stream with `stream.capture.sink` (the default output's monitor); on Windows, WASAPI loopback through `cpal`. It sends 48 kHz stereo 16-bit PCM in 10 ms chunks (~1.5 Mbit/s, no compression yet). The listener plays it through a jitter buffer that starts at 40 ms and trims above 150 ms. While the source is silent it sends empty keepalive chunks. Two devices never play each other's sound at the same time, to prevent an echo loop. Listening is saved and resumed at start, and a dropped link is retried every 3 s. Revoking `AUDIO` ends the session within 1 s.
+
+Measured (13 Dec 2026): a 440 Hz test tone played on Windows was captured from the laptop's own output monitor (peak 0.129), with 39 ms buffered on the laptop.
+
+## Reaching devices from anywhere
+Each agent reports every LAN and VPN address it has, including Tailscale `100.64.0.0/10`, in `DeviceInfo.addresses`. Peers learn these on every connection and store them. When connecting, the agent dials the address that worked last, the addresses it discovered on the LAN, and every reported address, all in parallel. So a paired device is reached over Tailscale from another network without any setup.
+
+## Installing
+- **Linux:** `scripts/install-linux.sh` installs to `~/.local/bin`, adds a systemd user service tied to the graphical session, and adds an app-menu entry.
+- **Windows:** `scripts/install-windows.ps1` copies the programs to `C:\noosync`, starts the agent hidden at logon (per-user Run key), and adds a Start menu shortcut.
+
 ## Files
 Files dropped on a paired device's card go to that device; files dropped on a remote-desktop window go to the device shown in it. Transfers always go through the normal transfer path (permission, consent, hashing, resume). Received files are never opened or run.
 
@@ -75,7 +87,6 @@ host (shares its screen)                          viewer
 - **The latency shown is measured on the host**: capture → decoded on the viewer → acknowledgement received back at the host. It is an upper bound on the true end-to-end latency, because it includes one extra network trip back.
 
 ## Not built yet (requested, with what it would take)
-- **Audio to the other device ("speaker").** Windows WASAPI loopback capture and PipeWire capture on Linux, Opus encoding, and playback on the receiver. A separate stream with its own permission.
 - **Pen tablets (Wacom).** Pressure and tilt need pen injection: `InjectSyntheticPointerInput` (`PT_PEN`) on Windows. libei has no tablet support yet, so a Linux receiver would need a uinput device, which requires root. Today a tablet works like a mouse.
 - **Bluetooth.** Devices are found on the LAN (mDNS) and over Tailscale. Neither Bluetooth discovery nor Bluetooth transport is implemented.
 - **Dragging a file across the screen edge** (as in Synergy on Windows and macOS). This needs OS drag-and-drop source and target integration on both sides (OLE `IDropTarget` and Wayland `wl_data_device`). Today, files are sent by dropping them on the app or on a viewer window.

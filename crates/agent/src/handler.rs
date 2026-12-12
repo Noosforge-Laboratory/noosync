@@ -112,6 +112,9 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             if !caps.contains(Capability::Input) {
                 inner.kvm.drop_controller(id);
             }
+            if !caps.contains(Capability::Audio) {
+                inner.audio.permission_removed(id);
+            }
             if caps.contains(Capability::Clipboard) {
                 crate::kvm::clipboard_granted(inner, id);
             }
@@ -132,6 +135,12 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             let id = parse_id(&device_id)?;
             crate::links::send(inner, id, &url, title).await?;
             ResponseData::Done
+        }
+        Request::AudioStatus => ResponseData::Audio(inner.audio_info()),
+        Request::AudioListen { device_id, on } => {
+            let id = parse_id(&device_id)?;
+            crate::audio::set_listening(inner, id, on).await?;
+            ResponseData::Audio(inner.audio_info())
         }
         Request::Links => ResponseData::Links {
             links: inner.links.list(),

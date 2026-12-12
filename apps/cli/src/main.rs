@@ -88,6 +88,13 @@ enum Cmd {
     Revoke {
         device: String,
     },
+    /// Play other devices' sound here: `audio`, `audio listen <device>`,
+    /// `audio stop <device>`. The other device must allow `audio`.
+    Audio {
+        #[arg(value_parser = ["status", "listen", "stop"])]
+        action: Option<String>,
+        device: Option<String>,
+    },
     /// Offer a web link (e.g. a browser tab) to a paired device. It is shown
     /// there; it is never opened automatically.
     Link {
@@ -433,6 +440,42 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?;
             println!("Revoked trust for {}.", d.name);
         }
+        Cmd::Audio { action, device } => {
+            let req = match (action.as_deref().unwrap_or("status"), device) {
+                ("status", _) => Request::AudioStatus,
+                (a, Some(dev)) => {
+                    let d = resolve_device(&client, &dev).await?;
+                    Request::AudioListen {
+                        device_id: d.device_id,
+                        on: a == "listen",
+                    }
+                }
+                (_, None) => bail!("name the device: noosync audio listen <device>"),
+            };
+            let ResponseData::Audio(a) = client.call(req).await? else {
+                bail!("unexpected reply")
+            };
+            if json {
+                return print_json(&a);
+            }
+            println!(
+                "Sound backend  {}{}",
+                a.backend,
+                if a.supported { "" } else { " (not supported)" }
+            );
+            for p in &a.listening {
+                println!(
+                    "Playing here   {:<20} {} ({:.0} ms buffered)",
+                    p.name, p.state, p.buffered_ms
+                );
+            }
+            for p in &a.serving {
+                println!("Heard by       {:<20} {}", p.name, p.state);
+            }
+            if a.listening.is_empty() && a.serving.is_empty() {
+                println!("No sound sharing. Start: noosync audio listen <device>");
+            }
+        }
         Cmd::Link { device, url, title } => {
             let d = resolve_device(&client, &device).await?;
             client
@@ -692,7 +735,14 @@ async fn devices(client: &Client) -> Result<Vec<DeviceEntry>> {
 }
 
 /// Match by full ID, unique ID prefix (≥ 4 chars) or unique name.
-const PERMISSIONS: [&str; 5] = ["input", "clipboard", "transfer", "screen", "remote"];
+const PERMISSIONS: [&str; 6] = [
+    "input",
+    "clipboard",
+    "transfer",
+    "screen",
+    "remote",
+    "audio",
+];
 
 #[derive(Debug, Subcommand)]
 enum RemoteAction {

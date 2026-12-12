@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS trusted_devices (
     last_seen INTEGER,
     last_addr TEXT
 );
+CREATE TABLE IF NOT EXISTS peer_addresses (
+    id TEXT NOT NULL,
+    addr TEXT NOT NULL,
+    PRIMARY KEY (id, addr)
+);
 CREATE TABLE IF NOT EXISTS audit_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
@@ -156,10 +161,17 @@ impl TrustStore {
 
     /// Remove trust entirely. Returns whether the device was trusted.
     pub fn revoke(&self, id: DeviceId) -> Result<bool, PermissionError> {
-        let n = self.db.lock().execute(
-            "DELETE FROM trusted_devices WHERE id = ?1",
-            params![id.to_string()],
-        )?;
+        let n = {
+            let db = self.db.lock();
+            db.execute(
+                "DELETE FROM peer_addresses WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            db.execute(
+                "DELETE FROM trusted_devices WHERE id = ?1",
+                params![id.to_string()],
+            )?
+        };
         if n > 0 {
             self.audit(Some(id), "revoked", "")?;
         }
@@ -198,6 +210,31 @@ impl TrustStore {
             params![id.to_string(), now_unix(), addr],
         )?;
         Ok(())
+    }
+
+    /// Replace the addresses a trusted peer says it can be reached at.
+    pub fn set_peer_addresses(
+        &self,
+        id: DeviceId,
+        addrs: &[String],
+    ) -> Result<(), PermissionError> {
+        let db = self.db.lock();
+        let id = id.to_string();
+        db.execute("DELETE FROM peer_addresses WHERE id = ?1", params![id])?;
+        for a in addrs.iter().take(32) {
+            db.execute(
+                "INSERT OR IGNORE INTO peer_addresses (id, addr) VALUES (?1, ?2)",
+                params![id, a],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn peer_addresses(&self, id: DeviceId) -> Result<Vec<String>, PermissionError> {
+        let db = self.db.lock();
+        let mut st = db.prepare("SELECT addr FROM peer_addresses WHERE id = ?1 ORDER BY addr")?;
+        let rows = st.query_map(params![id.to_string()], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 
     /// The single authorization entry point for peer requests.
@@ -314,5 +351,14 @@ mod tests {
         let d = s.get(id).unwrap().unwrap();
         assert!(d.auto_accept);
         assert_eq!(d.last_addr.as_deref(), Some("10.0.0.2:47820"));
+        s.set_peer_addresses(id, &["100.64.0.2:47820".into(), "10.0.0.2:47820".into()])
+            .unwrap();
+        assert_eq!(s.peer_addresses(id).unwrap().len(), 2);
+        s.set_peer_addresses(id, &["100.64.0.3:47820".into()])
+            .unwrap();
+        assert_eq!(
+            s.peer_addresses(id).unwrap(),
+            vec!["100.64.0.3:47820".to_string()]
+        );
     }
 }

@@ -145,6 +145,11 @@ pub fn devices(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut U
     egui::ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui_state.audio_listening = s
+                .audio
+                .as_ref()
+                .map(|a| a.listening.iter().map(|l| l.device_id.clone()).collect())
+                .unwrap_or_default();
             for d in &s.devices {
                 device_card(ui, d, backend, ui_state);
             }
@@ -236,6 +241,17 @@ fn device_card_body(
                         .clicked()
                     {
                         ui_state.open_viewer = Some((d.device_id.clone(), d.name.clone(), false));
+                    }
+                    let listening = ui_state.audio_listening.contains(&d.device_id);
+                    if ui
+                        .button(if listening { "🔊 Stop its sound" } else { "🔈 Play its sound here" })
+                        .on_hover_text("Play this device's speaker output on this computer (it must allow \"Hear my sound\").")
+                        .clicked()
+                    {
+                        backend.send(Command::AudioListen {
+                            device_id: d.device_id.clone(),
+                            on: !listening,
+                        });
                     }
                     if ui
                         .button("Send link…")
@@ -345,6 +361,14 @@ fn device_card_body(
                     "REMOTE",
                     "Control my screen",
                     "While viewing, let this device use this computer's mouse and keyboard.",
+                );
+                permission_toggle(
+                    ui,
+                    d,
+                    backend,
+                    "AUDIO",
+                    "Hear my sound",
+                    "Let this device play what this computer plays (its speaker output).",
                 );
             });
         }

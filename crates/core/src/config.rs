@@ -23,6 +23,7 @@ pub struct Config {
     pub transfer: TransferConfig,
     pub kvm: KvmConfig,
     pub remote: RemoteConfig,
+    pub audio: AudioConfig,
 }
 
 /// Remote desktop settings of *this* device. Who may view or control it is
@@ -62,6 +63,14 @@ impl RemoteConfig {
         self.keyframe_secs = self.keyframe_secs.clamp(1, 120);
         self
     }
+}
+
+/// Sound from other devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// Devices whose sound plays on this computer (resumed at start).
+    pub listen: Vec<String>,
 }
 
 /// Input sharing (software KVM) settings of *this* device as the
@@ -200,6 +209,7 @@ impl Default for Config {
             transfer: TransferConfig::default(),
             kvm: KvmConfig::default(),
             remote: RemoteConfig::default(),
+            audio: AudioConfig::default(),
         }
     }
 }

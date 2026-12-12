@@ -18,14 +18,17 @@ const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Unpaired peers may hold at most this many connections at once.
 const MAX_UNTRUSTED_CONNECTIONS: usize = 8;
 /// Candidate addresses dialled concurrently when connecting to a device.
-const MAX_PARALLEL_CONNECTS: usize = 8;
+const MAX_PARALLEL_CONNECTS: usize = 12;
 
 pub async fn accept_loop(inner: Arc<Inner>) {
     while let Some(incoming) = inner.endpoint.accept().await {
         let inner = inner.clone();
         tokio::spawn(async move {
             match inner.endpoint.complete(incoming).await {
-                Ok(conn) => serve_connection(inner, conn).await,
+                Ok(conn) => {
+                    tokio::spawn(learn_addresses(inner.clone(), conn.clone()));
+                    serve_connection(inner, conn).await;
+                }
                 Err(e) => tracing::debug!("incoming handshake failed: {e}"),
             }
         });
@@ -120,6 +123,7 @@ async fn dispatch_stream(
     let needed = match &body {
         Body::InputOpen(_) => Capability::Input,
         Body::RemoteOpen(_) => Capability::Screen,
+        Body::AudioOpen(_) => Capability::Audio,
         _ => Capability::Transfer,
     };
     if let Err(denied) = inner.trust.authorize(peer, needed)? {
@@ -144,6 +148,7 @@ async fn dispatch_stream(
         Body::InputOpen(open) => crate::kvm::serve_input(inner, peer, send, recv, open).await,
         Body::RemoteOpen(open) => crate::remote::serve_remote(inner, peer, send, recv, open).await,
         Body::LinkShare(l) => crate::links::receive(inner, peer, send, l).await,
+        Body::AudioOpen(_) => crate::audio::serve_audio(inner, peer, send, recv).await,
         Body::Ping(p) => {
             write_envelope(
                 &mut send,
@@ -168,28 +173,82 @@ async fn dispatch_stream(
     }
 }
 
-/// Candidate addresses for a device: discovery first, then last known address.
+/// Candidate addresses for a device: the address that worked last, what
+/// discovery sees on this LAN, then every address the device reported
+/// (LAN and Tailscale), so it is found from another network too. Tailscale
+/// addresses go before other reported ones.
 fn candidates(inner: &Inner, peer: DeviceId) -> Vec<SocketAddr> {
-    let mut out = Vec::new();
+    let mut out: Vec<SocketAddr> = Vec::new();
+    let mut add = |a: SocketAddr| {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    };
+    if let Ok(Some(dev)) = inner.trust.get(peer)
+        && let Some(addr) = dev.last_addr.and_then(|a| a.parse().ok())
+    {
+        add(addr);
+    }
     if let Some(ann) = inner
         .discovered
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&peer)
     {
-        out.extend(
-            ann.addresses
-                .iter()
-                .map(|ip| SocketAddr::new(*ip, ann.port)),
-        );
+        for ip in &ann.addresses {
+            add(SocketAddr::new(*ip, ann.port));
+        }
     }
-    if let Ok(Some(dev)) = inner.trust.get(peer)
-        && let Some(addr) = dev.last_addr.and_then(|a| a.parse().ok())
-        && !out.contains(&addr)
-    {
-        out.push(addr);
+    let mut reported: Vec<SocketAddr> = inner
+        .trust
+        .peer_addresses(peer)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|a| a.parse().ok())
+        .collect();
+    reported.sort_by_key(|a| !is_tailscale(a));
+    for a in reported {
+        add(a);
     }
     out
+}
+
+fn is_tailscale(a: &SocketAddr) -> bool {
+    matches!(a.ip(), std::net::IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+}
+
+/// Ask a trusted peer for its addresses over `conn` and remember them.
+pub(crate) async fn learn_addresses(inner: Arc<Inner>, conn: PeerConnection) {
+    let peer = conn.peer_id();
+    if !inner.trust.is_trusted(peer).unwrap_or(false) {
+        return;
+    }
+    let run = async {
+        let (mut send, mut recv) = conn.open_bi().await.ok()?;
+        write_envelope(
+            &mut send,
+            &pb::Envelope::new(Body::Ping(pb::Ping { nonce: 1 })),
+        )
+        .await
+        .ok()?;
+        let _ = send.finish();
+        match read_envelope(&mut recv).await.ok()?.body {
+            Some(Body::Pong(p)) => p.device,
+            _ => None,
+        }
+    };
+    if let Ok(Some(info)) = tokio::time::timeout(Duration::from_secs(10), run).await
+        && !info.addresses.is_empty()
+    {
+        let addrs: Vec<String> = info
+            .addresses
+            .iter()
+            .filter(|a| a.parse::<SocketAddr>().is_ok())
+            .cloned()
+            .collect();
+        let _ = inner.trust.set_peer_addresses(peer, &addrs);
+        tracing::debug!(peer = %peer.short(), ?addrs, "peer addresses");
+    }
 }
 
 /// Get an open connection to `peer`, connecting if needed.
@@ -226,6 +285,7 @@ pub async fn connect_to(inner: &Arc<Inner>, peer: DeviceId) -> Result<PeerConnec
                     .trust
                     .touch(peer, Some(&conn.remote_addr().to_string()));
                 tokio::spawn(serve_connection(inner.clone(), conn.clone()));
+                tokio::spawn(learn_addresses(inner.clone(), conn.clone()));
                 return Ok(conn);
             }
             Ok((addr, Err(e))) => {
