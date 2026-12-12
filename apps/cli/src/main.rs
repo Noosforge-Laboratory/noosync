@@ -108,6 +108,11 @@ enum Cmd {
     /// Mark a paired device as your own: every permission (input, clipboard,
     /// files, screen, control, sound), transfers and screen sessions
     /// accepted without asking, links opened at once. `off` brings prompts back.
+    /// Open the web address you last copied (Ctrl+L, Ctrl+C in the browser)
+    /// on another device: moves the tab you are looking at.
+    Tab {
+        device: String,
+    },
     Own {
         device: String,
         #[arg(value_parser = ["on", "off"])]
@@ -514,6 +519,15 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}  from {:<16} {}{title}", l.id, l.name, l.url);
             }
         }
+        Cmd::Tab { device } => {
+            let d = resolve_device(&client, &device).await?;
+            client
+                .call(Request::SendCopiedLink {
+                    device_id: d.device_id,
+                })
+                .await?;
+            println!("Opened on {}.", d.name);
+        }
         Cmd::Own { device, state } => {
             let d = resolve_device(&client, &device).await?;
             client
@@ -643,6 +657,7 @@ async fn run(cli: Cli) -> Result<()> {
                     max_fps: None,
                     bitrate_kbps: None,
                 },
+                RemoteAction::ResetScreens => Request::RemoteResetScreens,
                 RemoteAction::Quality { fps, kbps } => Request::RemoteConfigure {
                     ask: None,
                     max_fps: fps,
@@ -792,6 +807,9 @@ enum RemoteAction {
         #[arg(long)]
         kbps: Option<u32>,
     },
+    /// Choose again which screens are shared (the system asks at the next
+    /// session).
+    ResetScreens,
 }
 
 #[derive(Debug, Subcommand)]

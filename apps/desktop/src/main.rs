@@ -8,6 +8,7 @@
 mod app;
 mod backend;
 mod components;
+mod dock;
 mod layout_editor;
 mod screens;
 mod theme;

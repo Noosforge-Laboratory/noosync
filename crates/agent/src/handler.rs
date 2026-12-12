@@ -163,6 +163,27 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             }
             ResponseData::Done
         }
+        Request::SendCopiedLink { device_id } => {
+            let id = parse_id(&device_id)?;
+            let text = crate::kvm::last_copied_text(inner).unwrap_or_default();
+            let Some(url) = crate::links::validate_url(&text) else {
+                return Err(AgentError::Invalid(
+                    "copy a web address first (in the browser: Ctrl+L, then Ctrl+C)".into(),
+                ));
+            };
+            crate::links::send(inner, id, &url, None).await?;
+            ResponseData::Done
+        }
+        Request::RemoteResetScreens => {
+            for f in ["screencast-all.token", "screencast.token"] {
+                let p = inner.paths.data_dir.join(f);
+                if p.exists() {
+                    std::fs::remove_file(&p)?;
+                }
+            }
+            inner.trust.audit(None, "remote_screens_reset", "")?;
+            ResponseData::Done
+        }
         Request::RemoteConfigure {
             ask,
             max_fps,

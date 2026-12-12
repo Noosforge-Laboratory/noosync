@@ -71,6 +71,7 @@ pub struct Viewer {
     pub open: bool,
     /// Show one of the host's monitors (index) instead of all of them.
     focus: Option<usize>,
+    fullscreen: bool,
     /// Files dropped on this window, to be sent to the device.
     pub dropped: Vec<std::path::PathBuf>,
 }
@@ -134,6 +135,7 @@ impl Viewer {
             last_pos: None,
             open: true,
             focus: None,
+            fullscreen: false,
             dropped: Vec::new(),
         }
     }
@@ -188,6 +190,11 @@ impl Viewer {
                         );
                     });
                 });
+        }
+        // F11: full screen (the picture fills the monitor).
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.fullscreen = !self.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             let rel = self.release_all();
@@ -276,6 +283,14 @@ impl Viewer {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(if self.fullscreen { "Exit full screen" } else { "Full screen" })
+                            .on_hover_text("F11")
+                            .clicked()
+                        {
+                            self.fullscreen = !self.fullscreen;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                        }
                         if ui.button("Disconnect").clicked() {
                             let rel = self.release_all();
                             self.send(rel);
@@ -422,6 +437,10 @@ impl Viewer {
                     pressed,
                     ..
                 } => {
+                    // F11 is this window's full-screen key.
+                    if k == egui::Key::F11 {
+                        continue;
+                    }
                     if let Some(u) = hid_from_key(physical_key.unwrap_or(k)) {
                         self.track_key(u, pressed, &mut out);
                     }

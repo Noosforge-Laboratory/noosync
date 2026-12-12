@@ -870,6 +870,14 @@ pub fn settings(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
                     }
                 }
             });
+            if cfg!(target_os = "linux")
+                && ui
+                    .button("Choose shared screens again…")
+                    .on_hover_text("The system asks which screens to share at the next session (pick all of them to share every monitor).")
+                    .clicked()
+            {
+                backend.send(Command::RemoteResetScreens);
+            }
             ui.horizontal(|ui| {
                 ui.label("Bandwidth limit");
                 for (kbps, label) in [

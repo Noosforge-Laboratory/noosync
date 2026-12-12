@@ -19,6 +19,8 @@ pub use source::{ScreenHandle, ScreenPlatform, ScreenSettings, TestPattern};
 mod linux;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod win_dxgi;
 
 /// The screen capture platform of this OS.
 ///

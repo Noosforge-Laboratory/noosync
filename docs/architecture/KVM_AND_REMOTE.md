@@ -33,6 +33,42 @@ released.
 ## Links ("send this tab")
 `noosync link <device> <url>`, or "Send link…" on a device in the app. The receiver needs to have granted `TRANSFER`. Only `http(s)` URLs without whitespace or control characters, at most 4 KiB, are accepted. The receiver **only shows** the link (app banner with Open / Copy / Dismiss; `noosync links`). Nothing is opened automatically. The newest 50 are kept in memory, and sending and receiving are audited.
 
+## Windows screen capture: DXGI first, GDI as fallback
+- **The Windows host now captures with DXGI Desktop Duplication** (`crates/screen/src/win_dxgi.rs`).
+  - Every monitor of the primary GPU is duplicated. A monitor's picture is copied only when the GPU reports a new one.
+  - The cursor is still drawn with GDI on top, from a clean copy, so pointer-only moves also send a frame.
+- **GDI `BitBlt` stays as the fallback.** It is used when:
+  - duplication fails (secure desktop/UAC, display mode change): DXGI is retried every 0.5–2 s;
+  - a monitor is rotated;
+  - the monitors span more than one GPU.
+- **A 1 ms system timer (`timeBeginPeriod(1)`) is held while capturing.** Windows' default 15.6 ms sleep step had turned a 60 fps gap (16.7 ms) into 31 ms, which capped the GDI path at 30 fps.
+- **Defaults are now 60 fps and 20 Mbit/s** for sessions hosted here; both machines are set to that.
+- **Choosing screens again:** on Linux, `noosync remote reset-screens` (or the Settings button "Choose shared screens again…") forgets the portal's choice, so the next session asks which monitors to share.
+- **Viewer:** F11 or the "Full screen" button. F11 is not forwarded to the host.
+
+Measured, the laptop viewing the PC (`noosync view NHUT-NGUYEN --fps 60`, 1920×1080, 13 Dec 2026):
+
+| Capture | Screen | Result |
+|---|---|---|
+| GDI (before) | idle | 30.4 fps, encode ≈ 8.5 ms, capture→decoded→ack p50 14.3 ms / p95 16.1 ms |
+| GDI + 1 ms timer | idle | 30.2 fps: still 30, so GDI itself was the limit |
+| DXGI | idle | 8 frames in 10 s: frames are sent only on change, as intended |
+| DXGI | test window repainting every 10 ms | **52.4 fps** (55–57 fps in most seconds), 0.94 Mbit/s, encode 11–24 ms, capture→decoded→ack p50 26.5 ms / p95 29.4 ms |
+
+The GDI fallback after a UAC prompt was not exercised.
+
+## Dock and moving a browser tab
+- **Dock:** the app's sidebar has a "Dock" button (or start the app with `noosync-desktop --dock`). It opens a small always-on-top window with one tile per paired device.
+  - Dropping files on a tile sends them to that device; own devices accept without a prompt.
+  - GNOME Wayland may ignore "always on top".
+- **Moving a tab:**
+  1. In the browser, press Ctrl+L then Ctrl+C to copy the page address.
+  2. Click "Send copied link" on the device's tile, or run `noosync tab <device>`.
+  3. The page opens on that device straight away (own devices), and is not left in its list of offered links.
+  - The address comes from the text clipboard that clipboard sync watches, and only http(s) addresses are accepted.
+- **Measured:** the laptop copied `https://example.com/?noosync-tab-test` with `wl-copy`, then ran `noosync tab NHUT-NGUYEN`. Chrome processes started on the PC within 4 s, and the PC's link list showed the link from may-chinh.
+- **Not yet checked by hand:** the dock window itself (look, dropping onto it). Its drop sends through the same request as the main window's drop area.
+
 ## Copy and paste of files and images
 Clipboard sync carries text, **images** and **files** between devices that allow `CLIPBOARD`.
 

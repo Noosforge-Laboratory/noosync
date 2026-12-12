@@ -65,8 +65,8 @@ impl Default for RemoteConfig {
         Self {
             ask: true,
             ask_timeout_secs: 60,
-            max_fps: 30,
-            bitrate_kbps: 8000,
+            max_fps: 60,
+            bitrate_kbps: 20_000,
             keyframe_secs: 10,
         }
     }

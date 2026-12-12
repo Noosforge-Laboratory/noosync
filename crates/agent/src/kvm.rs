@@ -72,6 +72,8 @@ struct ClipHub {
     out: broadcast::Sender<Arc<ClipItem>>,
     /// Hash of the content last applied from a peer (loop prevention).
     last_applied: Mutex<Option<u64>>,
+    /// Text last copied on this computer (for "send copied link").
+    last_local_text: Mutex<Option<String>>,
 }
 
 /// What was copied.
@@ -136,6 +138,7 @@ impl KvmState {
                 cmd: Mutex::default(),
                 out,
                 last_applied: Mutex::default(),
+                last_local_text: Mutex::default(),
             },
         }
     }
@@ -429,6 +432,14 @@ fn ensure_clipboard(inner: &Arc<Inner>) {
                 | ClipboardEvent::ChangedImage(_)
                 | ClipboardEvent::ChangedFiles(_) => {
                     let cfg = inner.cfg().kvm;
+                    if let ClipboardEvent::Changed(t) = &ev {
+                        *inner
+                            .kvm
+                            .clip
+                            .last_local_text
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+                    }
                     let item = match ev {
                         ClipboardEvent::Changed(t) if t.len() <= cfg.clipboard_max_bytes => {
                             ClipItem::Text(t)
@@ -534,6 +545,17 @@ fn apply_remote_clipboard(inner: &Inner, peer: DeviceId, item: ClipItem) {
         };
         let _ = cmd.try_send(cmd_item);
     }
+}
+
+/// The text last copied on this computer (while clipboard sync runs).
+pub(crate) fn last_copied_text(inner: &Inner) -> Option<String> {
+    inner
+        .kvm
+        .clip
+        .last_local_text
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Files copied on `peer` arrived here (a "clipboard" transfer): offer them

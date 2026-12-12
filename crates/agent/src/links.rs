@@ -113,10 +113,12 @@ pub async fn receive(
     // From the user's own device a link opens right away ("move a tab").
     // Only validated http(s) URLs get here; nothing else is ever opened.
     if inner.trust.is_own(peer).unwrap_or(false) && inner.cfg().links.auto_open_own {
+        // Already open: nothing left to offer.
         open_in_browser(&info.url);
+    } else {
+        inner.links.push(info.clone());
+        inner.emit(Event::LinkReceived(info));
     }
-    inner.links.push(info.clone());
-    inner.emit(Event::LinkReceived(info));
     write_envelope(&mut send, &pb::Envelope::new(Body::LinkAck(pb::LinkAck {}))).await?;
     let _ = send.finish();
     Ok(())

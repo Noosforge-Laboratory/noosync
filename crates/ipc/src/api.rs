@@ -135,6 +135,14 @@ pub enum Request {
         #[serde(default)]
         bitrate_kbps: Option<u32>,
     },
+    /// Open the link last copied on this computer (its clipboard text, if
+    /// it is a web address) on another device: moves a browser tab.
+    SendCopiedLink {
+        device_id: String,
+    },
+    /// Forget which screens were chosen in the system's screen-sharing
+    /// dialog (Linux): the next session asks again.
+    RemoteResetScreens,
     /// Start receiving [`Event`]s on this connection.
     Subscribe,
     Shutdown,

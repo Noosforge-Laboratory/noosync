@@ -58,6 +58,7 @@ pub struct NoosyncApp {
     ui_state: UiState,
     capture: Option<Capture>,
     viewers: Vec<crate::viewer::Viewer>,
+    dock: crate::dock::Dock,
 }
 
 /// Developer aid: `NOOSYNC_DESKTOP_CAPTURE=out.ppm` renders the window for a
@@ -98,6 +99,7 @@ impl NoosyncApp {
             ui_state: UiState::default(),
             capture,
             viewers: Vec::new(),
+            dock: crate::dock::Dock::new(std::env::args().any(|a| a == "--dock")),
         }
     }
 }
@@ -171,6 +173,14 @@ impl eframe::App for NoosyncApp {
                     {
                         self.screen = screen;
                     }
+                }
+                ui.add_space(10.0);
+                if ui
+                    .add_sized([ui.available_width(), 30.0], egui::Button::new("Dock"))
+                    .on_hover_text("A small always-on-top window: drop files on a device, or send it the link you copied.")
+                    .clicked()
+                {
+                    self.dock.open = !self.dock.open;
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     if s.connected {
@@ -538,6 +548,18 @@ impl eframe::App for NoosyncApp {
             }
         }
         self.viewers.retain(|v| v.open);
+        let devices = lock(&self.backend.state).devices.clone();
+        self.dock.show(&ctx, &devices);
+        for a in std::mem::take(&mut self.dock.actions) {
+            match a {
+                crate::dock::DockAction::SendFiles { device_id, paths } => {
+                    self.backend.send(Command::Send { device_id, paths });
+                }
+                crate::dock::DockAction::SendCopiedLink { device_id } => {
+                    self.backend.send(Command::SendCopiedLink { device_id });
+                }
+            }
+        }
         self.handle_capture(&ctx);
     }
 }
@@ -552,19 +574,23 @@ impl NoosyncApp {
             let path = c.path.clone();
             let ctx2 = ctx.clone();
             let cb = egui::ScreenshotCallback::new(move |image| {
-                let [w, h] = image.resolution();
-                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-                for px in image.pixels() {
-                    out.extend_from_slice(&[px.r(), px.g(), px.b()]);
-                }
-                if let Err(e) = std::fs::write(&path, out) {
-                    tracing::error!("cannot save capture: {e}");
-                }
+                save_ppm(&path, &image);
                 ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
             });
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
         }
         ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+fn save_ppm(path: &std::path::Path, image: &egui::ColorImage) {
+    let [w, h] = image.resolution();
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for px in image.pixels() {
+        out.extend_from_slice(&[px.r(), px.g(), px.b()]);
+    }
+    if let Err(e) = std::fs::write(path, out) {
+        tracing::error!("cannot save capture: {e}");
     }
 }
 

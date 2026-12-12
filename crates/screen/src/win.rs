@@ -26,6 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::source::{Producer, SourceStatus};
+use crate::win_dxgi::Duplicator;
 use crate::{ScreenError, ScreenHandle, ScreenPlatform, ScreenSettings};
 
 pub struct GdiCapture;
@@ -180,6 +181,25 @@ impl Surface {
         }
     }
 
+    /// Cursor position and shape (to notice pointer-only changes).
+    fn cursor_state(&self) -> (i32, i32, usize) {
+        unsafe {
+            let mut ci: CURSORINFO = std::mem::zeroed();
+            ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 {
+                return (i32::MIN, i32::MIN, 0);
+            }
+            (ci.ptScreenPos.x, ci.ptScreenPos.y, ci.hCursor as usize)
+        }
+    }
+
+    /// Replace the surface's pixels (same size, BGRA).
+    fn load(&self, pixels: &[u8]) {
+        let n = self.len().min(pixels.len());
+        // SAFETY: `bits` points to the DIB's `len()` bytes, owned by self.
+        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.bits, n) };
+    }
+
     fn copy_out(&self) -> Vec<u8> {
         // SAFETY: the DIB section holds exactly w*h*4 bytes while selected.
         unsafe { std::slice::from_raw_parts(self.bits, self.len()) }.to_vec()
@@ -198,17 +218,42 @@ impl Drop for Surface {
     }
 }
 
+/// Ends the 1 ms timer period when capture stops.
+struct TimerPeriod;
+
+impl Drop for TimerPeriod {
+    fn drop(&mut self) {
+        // SAFETY: matches the timeBeginPeriod(1) in `run`.
+        unsafe {
+            windows_sys::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
 fn run(mut p: Producer, settings: ScreenSettings) {
     // SAFETY: process-wide DPI awareness so the capture is in physical pixels
     // (fails harmlessly if already set).
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    // Windows sleeps in 15.6 ms steps by default, which turns a 16.7 ms
+    // frame gap into 31 ms (30 fps). Ask for 1 ms timers while capturing.
+    // SAFETY: plain call; balanced by timeEndPeriod below.
+    let _timer = unsafe {
+        windows_sys::Win32::Media::timeBeginPeriod(1);
+        TimerPeriod
+    };
     let interval = Duration::from_secs_f32(1.0 / settings.max_fps.clamp(1.0, 120.0));
     let mut surface: Option<Surface> = None;
     let mut checked = Instant::now() - Duration::from_secs(10);
     let mut next = Instant::now();
     let mut started = false;
+    // DXGI path: `clean` holds the desktop without the cursor.
+    let mut dxgi: Option<Duplicator> = None;
+    let mut dxgi_retry = Instant::now();
+    let mut clean: Vec<u8> = Vec::new();
+    let mut last_cursor = (i32::MIN, i32::MIN, 0usize);
+    let mut have_picture = false;
     while !p.stopped() {
         // Re-check the desktop size about once a second (monitor changes).
         if checked.elapsed() >= Duration::from_secs(1) || surface.is_none() {
@@ -216,31 +261,81 @@ fn run(mut p: Producer, settings: ScreenSettings) {
             let area = virtual_desktop();
             if surface.as_ref().is_none_or(|s| s.area != area) {
                 surface = Surface::new(area);
+                dxgi = None;
+                have_picture = false;
             }
         }
-        match surface.as_ref() {
-            Some(s) if s.grab() => {
-                if !started {
-                    started = true;
-                    p.status(SourceStatus::Running);
+        let Some(s) = surface.as_ref() else {
+            p.status(SourceStatus::Failed(
+                "cannot create a GDI capture surface".into(),
+            ));
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        let a = s.area;
+        if dxgi.is_none() && dxgi_retry <= Instant::now() {
+            match Duplicator::new() {
+                Ok(d) if d.covers(a.x, a.y, a.w, a.h) => {
+                    tracing::info!("screen capture via DXGI desktop duplication");
+                    clean = vec![0; s.len()];
+                    have_picture = false;
+                    dxgi = Some(d);
                 }
-                let (w, h) = (s.area.w as u32, s.area.h as u32);
-                p.publish(w, h, w as usize * 4, s.copy_out());
-            }
-            Some(_) => {}
-            None => {
-                p.status(SourceStatus::Failed(
-                    "cannot create a GDI capture surface".into(),
-                ));
-                std::thread::sleep(Duration::from_millis(500));
+                Ok(_) => {
+                    tracing::info!("a monitor is on another GPU: screen capture via GDI");
+                    dxgi_retry = Instant::now() + Duration::from_secs(30);
+                }
+                Err(e) => {
+                    tracing::debug!("DXGI duplication unavailable ({e}); using GDI");
+                    dxgi_retry = Instant::now() + Duration::from_secs(2);
+                }
             }
         }
-        next += interval;
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
+        let grabbed = if let Some(d) = dxgi.as_mut() {
+            let wait = next
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 100) as u32;
+            match d.grab(wait, &mut clean, a.w, a.x, a.y) {
+                Ok(changed) => {
+                    have_picture |= changed;
+                    let cursor = s.cursor_state();
+                    if have_picture && (changed || cursor != last_cursor || !started) {
+                        last_cursor = cursor;
+                        s.load(&clean);
+                        s.draw_cursor();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(e) => {
+                    // Secure desktop, mode change, …: GDI until it works again.
+                    tracing::debug!("DXGI capture lost ({e}); retrying");
+                    dxgi = None;
+                    dxgi_retry = Instant::now() + Duration::from_millis(500);
+                    s.grab()
+                }
+            }
         } else {
-            next = now;
+            s.grab()
+        };
+        if grabbed {
+            if !started {
+                started = true;
+                p.status(SourceStatus::Running);
+            }
+            let (w, h) = (a.w as u32, a.h as u32);
+            p.publish(w, h, w as usize * 4, s.copy_out());
+        }
+        if grabbed || dxgi.is_none() {
+            next += interval;
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now;
+            }
         }
     }
 }

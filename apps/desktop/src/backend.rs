@@ -101,6 +101,10 @@ pub enum Command {
         on: bool,
     },
     RemoteDisconnect(String),
+    RemoteResetScreens,
+    SendCopiedLink {
+        device_id: String,
+    },
     RemoteConfigure {
         ask: Option<bool>,
         max_fps: Option<u32>,
@@ -510,6 +514,18 @@ async fn run_command(
         }
         Command::RemoteDisconnect(device_id) => {
             client.call(Request::RemoteDisconnect { device_id }).await?;
+        }
+        Command::SendCopiedLink { device_id } => {
+            client.call(Request::SendCopiedLink { device_id }).await?;
+            notice(state, "Link sent: it opens on the other device.", false);
+        }
+        Command::RemoteResetScreens => {
+            client.call(Request::RemoteResetScreens).await?;
+            notice(
+                state,
+                "The next screen session asks which screens to share.",
+                false,
+            );
         }
         Command::RemoteConfigure {
             ask,
