@@ -1,0 +1,248 @@
+//! Accepting connections, dispatching streams and connecting to peers.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use noosync_identity::DeviceId;
+use noosync_ipc::Event;
+use noosync_network::{PeerConnection, RecvStream, SendStream};
+use noosync_permissions::Capability;
+use noosync_protocol::pb::{self, envelope::Body};
+use noosync_protocol::{read_envelope, write_envelope};
+
+use crate::{AgentError, Inner};
+
+/// Time allowed for the first message on a new stream.
+const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Unpaired peers may hold at most this many connections at once.
+const MAX_UNTRUSTED_CONNECTIONS: usize = 8;
+
+pub async fn accept_loop(inner: Arc<Inner>) {
+    while let Some(incoming) = inner.endpoint.accept().await {
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            match inner.endpoint.complete(incoming).await {
+                Ok(conn) => serve_connection(inner, conn).await,
+                Err(e) => tracing::debug!("incoming handshake failed: {e}"),
+            }
+        });
+    }
+    tracing::debug!("accept loop finished");
+}
+
+fn untrusted_connection_count(inner: &Inner) -> usize {
+    let conns = inner.connections.lock().unwrap_or_else(|e| e.into_inner());
+    conns
+        .keys()
+        .filter(|id| !inner.trust.is_trusted(**id).unwrap_or(false))
+        .count()
+}
+
+/// Track a connection and serve streams the peer opens on it.
+pub async fn serve_connection(inner: Arc<Inner>, conn: PeerConnection) {
+    let peer = conn.peer_id();
+    let trusted = inner.trust.is_trusted(peer).unwrap_or(false);
+    if !trusted && untrusted_connection_count(&inner) >= MAX_UNTRUSTED_CONNECTIONS {
+        tracing::warn!(peer = %peer.short(), "too many unpaired connections; refusing");
+        conn.close(b"busy");
+        return;
+    }
+    if trusted {
+        let _ = inner
+            .trust
+            .touch(peer, Some(&conn.remote_addr().to_string()));
+    }
+    register(&inner, &conn);
+    tracing::debug!(peer = %peer.short(), addr = %conn.remote_addr(), trusted, "connection established");
+    loop {
+        match conn.accept_bi().await {
+            Ok((send, recv)) => {
+                let inner = inner.clone();
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = dispatch_stream(inner, conn, send, recv).await {
+                        tracing::debug!("stream ended with error: {e}");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::debug!(peer = %peer.short(), "connection closed: {e}");
+                break;
+            }
+        }
+    }
+    unregister(&inner, &conn);
+}
+
+fn register(inner: &Inner, conn: &PeerConnection) {
+    inner
+        .connections
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(conn.peer_id(), conn.clone());
+    inner.emit(Event::DevicesChanged);
+}
+
+fn unregister(inner: &Inner, conn: &PeerConnection) {
+    let mut conns = inner.connections.lock().unwrap_or_else(|e| e.into_inner());
+    if conns
+        .get(&conn.peer_id())
+        .is_some_and(|c| c.raw().stable_id() == conn.raw().stable_id())
+    {
+        conns.remove(&conn.peer_id());
+    }
+    drop(conns);
+    inner.emit(Event::DevicesChanged);
+}
+
+async fn dispatch_stream(
+    inner: Arc<Inner>,
+    conn: PeerConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) -> Result<(), AgentError> {
+    let env = tokio::time::timeout(FIRST_MESSAGE_TIMEOUT, read_envelope(&mut recv))
+        .await
+        .map_err(|_| AgentError::Timeout("first message"))??;
+    let peer = conn.peer_id();
+    let body = env
+        .body
+        .ok_or_else(|| AgentError::Invalid("empty message".into()))?;
+    // Pairing is the only request an unpaired device may make.
+    if let Body::PairRequest(req) = body {
+        return crate::pairing::respond(inner, conn, send, recv, req).await;
+    }
+    if let Err(denied) = inner.trust.authorize(peer, Capability::Transfer)? {
+        inner
+            .trust
+            .audit(Some(peer), "denied", &format!("stream request: {denied}"))?;
+        write_envelope(
+            &mut send,
+            &pb::Envelope::error(pb::ErrorCode::Unauthorized, denied.to_string()),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    match body {
+        Body::TransferOffer(offer) => {
+            crate::transfers::handle_offer(inner, conn, send, recv, offer).await
+        }
+        Body::FileHeader(header) => {
+            crate::transfers::handle_file(inner, conn, send, recv, header).await
+        }
+        Body::Ping(p) => {
+            write_envelope(
+                &mut send,
+                &pb::Envelope::new(Body::Pong(pb::Pong {
+                    nonce: p.nonce,
+                    device: Some(inner.local_info()),
+                })),
+            )
+            .await?;
+            let _ = send.finish();
+            Ok(())
+        }
+        _ => {
+            write_envelope(
+                &mut send,
+                &pb::Envelope::error(pb::ErrorCode::BadRequest, "unexpected message"),
+            )
+            .await?;
+            let _ = send.finish();
+            Ok(())
+        }
+    }
+}
+
+/// Candidate addresses for a device: discovery first, then last known address.
+fn candidates(inner: &Inner, peer: DeviceId) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    if let Some(ann) = inner
+        .discovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&peer)
+    {
+        out.extend(
+            ann.addresses
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, ann.port)),
+        );
+    }
+    if let Ok(Some(dev)) = inner.trust.get(peer) {
+        if let Some(addr) = dev.last_addr.and_then(|a| a.parse().ok()) {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+/// Get an open connection to `peer`, connecting if needed.
+pub async fn connect_to(inner: &Arc<Inner>, peer: DeviceId) -> Result<PeerConnection, AgentError> {
+    if let Some(c) = inner
+        .connections
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&peer)
+        .filter(|c| !c.is_closed())
+        .cloned()
+    {
+        return Ok(c);
+    }
+    let addrs = candidates(inner, peer);
+    if addrs.is_empty() {
+        return Err(AgentError::Offline(format!(
+            "{} has no known address (not discovered)",
+            peer.short()
+        )));
+    }
+    let mut last = None;
+    for addr in addrs {
+        match inner.endpoint.connect(addr, Some(peer)).await {
+            Ok(conn) => {
+                let _ = inner
+                    .trust
+                    .touch(peer, Some(&conn.remote_addr().to_string()));
+                tokio::spawn(serve_connection(inner.clone(), conn.clone()));
+                return Ok(conn);
+            }
+            Err(e) => {
+                tracing::debug!(%addr, "connect failed: {e}");
+                last = Some(e);
+            }
+        }
+    }
+    Err(AgentError::Offline(
+        last.map(|e| e.to_string()).unwrap_or_default(),
+    ))
+}
+
+/// Connect to an explicit address (manual connection, used for pairing).
+pub async fn connect_addr(inner: &Arc<Inner>, addr: &str) -> Result<PeerConnection, AgentError> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(addr)
+        .await
+        .map_err(|e| AgentError::Invalid(format!("cannot resolve {addr}: {e}")))?
+        .collect();
+    let mut last = None;
+    for a in resolved {
+        match inner.endpoint.connect(a, None).await {
+            Ok(conn) => {
+                if conn.peer_id() == inner.device_id {
+                    conn.close(b"self");
+                    return Err(AgentError::Invalid("that address is this device".into()));
+                }
+                tokio::spawn(serve_connection(inner.clone(), conn.clone()));
+                return Ok(conn);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(AgentError::Offline(
+        last.map(|e| e.to_string())
+            .unwrap_or_else(|| format!("{addr} did not resolve")),
+    ))
+}

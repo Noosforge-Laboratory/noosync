@@ -2166,7 +2166,8 @@ name = "noosync-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "getrandom 0.3.4",
+ "blake3",
+ "clap",
  "noosync-core",
  "noosync-discovery",
  "noosync-identity",
@@ -2175,7 +2176,6 @@ dependencies = [
  "noosync-permissions",
  "noosync-protocol",
  "noosync-transfer",
- "quinn",
  "serde",
  "serde_json",
  "tempfile",

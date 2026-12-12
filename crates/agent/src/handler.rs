@@ -1,0 +1,330 @@
+//! Local API request handling.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use noosync_identity::DeviceId;
+use noosync_ipc::{
+    API_VERSION, AuditEntry, DeviceEntry, Event, PeerTarget, Request, ResponseData, SettingsUpdate,
+    StatusInfo,
+};
+use noosync_permissions::{Capability, CapabilitySet};
+use noosync_protocol::pb::{self, envelope::Body};
+use noosync_protocol::{read_envelope, write_envelope};
+use tokio::sync::broadcast;
+
+use crate::{AgentError, Inner};
+
+pub struct IpcHandler(pub Arc<Inner>);
+
+impl noosync_ipc::Handler for IpcHandler {
+    async fn handle(&self, request: Request) -> Result<ResponseData, String> {
+        handle(&self.0, request).await.map_err(|e| e.to_string())
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.events.subscribe()
+    }
+}
+
+fn parse_id(s: &str) -> Result<DeviceId, AgentError> {
+    s.parse()
+        .map_err(|_| AgentError::Invalid(format!("invalid device ID {s:?}")))
+}
+
+pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, AgentError> {
+    Ok(match req {
+        Request::Status => ResponseData::Status(status(inner)),
+        Request::ListDevices => ResponseData::Devices {
+            devices: devices(inner)?,
+        },
+        Request::Pair { target } => {
+            let conn = match target {
+                PeerTarget::Device { device_id } => {
+                    let id = parse_id(&device_id)?;
+                    crate::connections::connect_to(inner, id).await?
+                }
+                PeerTarget::Address { addr } => {
+                    crate::connections::connect_addr(inner, &addr).await?
+                }
+            };
+            ResponseData::PairStarted(crate::pairing::initiate(inner, conn).await?)
+        }
+        Request::PairDecision { pair_id, accept } => {
+            if !inner.pairing.decide(&pair_id, accept) {
+                return Err(AgentError::Invalid("no such pending pairing".into()));
+            }
+            ResponseData::Done
+        }
+        Request::Revoke { device_id } => {
+            let id = parse_id(&device_id)?;
+            if !inner.trust.revoke(id)? {
+                return Err(AgentError::NotPaired(id.short()));
+            }
+            // Drop any live connection so revocation takes effect immediately.
+            if let Some(c) = inner
+                .connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id)
+            {
+                c.close(b"revoked");
+            }
+            inner.emit(Event::DevicesChanged);
+            ResponseData::Done
+        }
+        Request::SetAutoAccept { device_id, enabled } => {
+            let id = parse_id(&device_id)?;
+            if !inner.trust.set_auto_accept(id, enabled)? {
+                return Err(AgentError::NotPaired(id.short()));
+            }
+            inner
+                .trust
+                .audit(Some(id), "auto_accept", &enabled.to_string())?;
+            inner.emit(Event::DevicesChanged);
+            ResponseData::Done
+        }
+        Request::SetCapabilities {
+            device_id,
+            capabilities,
+        } => {
+            let id = parse_id(&device_id)?;
+            let caps = capabilities
+                .iter()
+                .map(|c| c.parse::<Capability>())
+                .collect::<Result<CapabilitySet, _>>()
+                .map_err(AgentError::Invalid)?;
+            if !inner.trust.set_capabilities(id, caps)? {
+                return Err(AgentError::NotPaired(id.short()));
+            }
+            inner.emit(Event::DevicesChanged);
+            ResponseData::Done
+        }
+        Request::Ping { device_id } => {
+            let id = parse_id(&device_id)?;
+            ResponseData::Pong {
+                rtt_ms: ping(inner, id).await?,
+            }
+        }
+        Request::Send { device_id, paths } => {
+            let id = parse_id(&device_id)?;
+            ResponseData::TransferStarted {
+                transfer_id: crate::transfers::start_send(inner, id, paths).await?,
+            }
+        }
+        Request::ListTransfers { limit } => {
+            let transfers = inner
+                .transfers
+                .list(limit.clamp(1, 1000))?
+                .into_iter()
+                .map(|r| {
+                    let t = inner.progress.get(&r.id);
+                    crate::progress::to_info(r, t.as_deref())
+                })
+                .collect();
+            ResponseData::Transfers { transfers }
+        }
+        Request::TransferDecision {
+            transfer_id,
+            accept,
+        } => {
+            if !inner.transfer_state.decide(&transfer_id, accept) {
+                return Err(AgentError::Invalid("no such pending transfer".into()));
+            }
+            ResponseData::Done
+        }
+        Request::PauseTransfer { transfer_id } => {
+            crate::transfers::pause(inner, &transfer_id)?;
+            ResponseData::Done
+        }
+        Request::ResumeTransfer { transfer_id } => {
+            crate::transfers::resume(inner, &transfer_id)?;
+            ResponseData::Done
+        }
+        Request::CancelTransfer { transfer_id } => {
+            crate::transfers::cancel(inner, &transfer_id)?;
+            ResponseData::Done
+        }
+        Request::ListPrompts => ResponseData::Prompts {
+            pairs: inner.pairing.prompts(),
+            transfers: inner.transfer_state.prompts(),
+        },
+        Request::Audit { limit } => ResponseData::Audit {
+            events: inner
+                .trust
+                .recent_audit(limit.clamp(1, 1000))?
+                .into_iter()
+                .map(|a| AuditEntry {
+                    ts: a.ts,
+                    device: a.device,
+                    event: a.event,
+                    detail: a.detail,
+                })
+                .collect(),
+        },
+        Request::UpdateSettings { settings } => {
+            update_settings(inner, settings)?;
+            ResponseData::Status(status(inner))
+        }
+        Request::Subscribe => ResponseData::Done,
+        Request::Shutdown => {
+            inner.shutdown.notify_waiters();
+            ResponseData::Done
+        }
+    })
+}
+
+fn status(inner: &Inner) -> StatusInfo {
+    let cfg = inner.cfg();
+    StatusInfo {
+        api_version: API_VERSION,
+        version: noosync_core::VERSION.to_string(),
+        device_id: inner.device_id.to_string(),
+        device_name: cfg.device_name.clone(),
+        platform: noosync_protocol::current_platform().to_string(),
+        port: inner.endpoint.local_addr().map(|a| a.port()).unwrap_or(0),
+        download_dir: cfg.download_dir(&inner.paths),
+        discovery_enabled: cfg.discovery_enabled,
+        uptime_secs: inner.started.elapsed().as_secs(),
+        active_connections: inner
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        max_bytes_per_sec: cfg.transfer.max_bytes_per_sec,
+    }
+}
+
+fn devices(inner: &Inner) -> Result<Vec<DeviceEntry>, AgentError> {
+    let mut out: BTreeMap<DeviceId, DeviceEntry> = BTreeMap::new();
+    for d in inner.trust.list()? {
+        out.insert(
+            d.id,
+            DeviceEntry {
+                device_id: d.id.to_string(),
+                name: d.name,
+                trusted: true,
+                discovered: false,
+                connected: false,
+                addresses: d.last_addr.into_iter().collect(),
+                platform: String::new(),
+                version: String::new(),
+                capabilities: d
+                    .capabilities
+                    .iter()
+                    .map(|c| c.name().to_string())
+                    .collect(),
+                auto_accept: d.auto_accept,
+                last_seen: d.last_seen,
+                rtt_ms: None,
+            },
+        );
+    }
+    for (id, ann) in inner
+        .discovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        let addrs: Vec<String> = ann
+            .addresses
+            .iter()
+            .map(|ip| std::net::SocketAddr::new(*ip, ann.port).to_string())
+            .collect();
+        let e = out.entry(*id).or_insert_with(|| DeviceEntry {
+            device_id: id.to_string(),
+            name: crate::util::clean_name(&ann.name),
+            trusted: false,
+            discovered: true,
+            connected: false,
+            addresses: Vec::new(),
+            platform: String::new(),
+            version: String::new(),
+            capabilities: Vec::new(),
+            auto_accept: false,
+            last_seen: None,
+            rtt_ms: None,
+        });
+        e.discovered = true;
+        e.addresses = addrs;
+        e.platform = crate::util::clean_name(&ann.platform);
+        e.version = crate::util::clean_name(&ann.version);
+    }
+    for (id, conn) in inner
+        .connections
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        if conn.is_closed() {
+            continue;
+        }
+        if let Some(e) = out.get_mut(id) {
+            e.connected = true;
+            e.rtt_ms = Some(conn.rtt().as_secs_f64() * 1000.0);
+            if !e.discovered {
+                e.addresses = vec![conn.remote_addr().to_string()];
+            }
+        }
+    }
+    Ok(out.into_values().collect())
+}
+
+async fn ping(inner: &Arc<Inner>, id: DeviceId) -> Result<f64, AgentError> {
+    if !inner.trust.is_trusted(id)? {
+        return Err(AgentError::NotPaired(id.short()));
+    }
+    let conn = crate::connections::connect_to(inner, id).await?;
+    let start = Instant::now();
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let nonce = u64::from_le_bytes(noosync_core::util::random_bytes::<8>()?);
+    write_envelope(
+        &mut send,
+        &pb::Envelope::new(Body::Ping(pb::Ping { nonce })),
+    )
+    .await?;
+    let _ = send.finish();
+    let env = tokio::time::timeout(Duration::from_secs(10), read_envelope(&mut recv))
+        .await
+        .map_err(|_| AgentError::Timeout("ping"))??;
+    match env.body {
+        Some(Body::Pong(p)) if p.nonce == nonce => Ok(start.elapsed().as_secs_f64() * 1000.0),
+        Some(Body::Error(e)) => Err(AgentError::Peer {
+            code: pb::ErrorCode::try_from(e.code).unwrap_or(pb::ErrorCode::Unspecified),
+            message: e.message,
+        }),
+        _ => Err(AgentError::Invalid("bad ping reply".into())),
+    }
+}
+
+fn update_settings(inner: &Arc<Inner>, s: SettingsUpdate) -> Result<(), AgentError> {
+    let renamed;
+    {
+        let mut cfg = inner.config.write().unwrap_or_else(|e| e.into_inner());
+        renamed = s
+            .device_name
+            .as_ref()
+            .is_some_and(|n| *n != cfg.device_name);
+        if let Some(n) = s.device_name {
+            let n = crate::util::clean_name(&n);
+            cfg.device_name = n;
+        }
+        if let Some(d) = s.download_dir {
+            if !d.is_absolute() {
+                return Err(AgentError::Invalid(
+                    "download directory must be absolute".into(),
+                ));
+            }
+            cfg.download_dir = Some(d);
+        }
+        if let Some(r) = s.max_bytes_per_sec {
+            cfg.transfer.max_bytes_per_sec = r;
+        }
+        cfg.save(&inner.paths.config_file())?;
+    }
+    if renamed && inner.cfg().discovery_enabled {
+        inner.start_discovery()?;
+    }
+    Ok(())
+}

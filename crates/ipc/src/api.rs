@@ -1,0 +1,289 @@
+//! Request, response and event types of the local API.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// API version; bump on incompatible changes.
+pub const API_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PeerTarget {
+    /// A device seen via discovery or already trusted.
+    Device { device_id: String },
+    /// A manual `host:port` (or `ip:port`) address.
+    Address { addr: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    ListDevices,
+    /// Start pairing; returns the pairing code. Completion arrives as an event.
+    Pair {
+        target: PeerTarget,
+    },
+    /// Confirm or reject a pairing after comparing codes.
+    PairDecision {
+        pair_id: String,
+        accept: bool,
+    },
+    Revoke {
+        device_id: String,
+    },
+    SetAutoAccept {
+        device_id: String,
+        enabled: bool,
+    },
+    SetCapabilities {
+        device_id: String,
+        capabilities: Vec<String>,
+    },
+    /// Measure round-trip time to a trusted device.
+    Ping {
+        device_id: String,
+    },
+    Send {
+        device_id: String,
+        paths: Vec<PathBuf>,
+    },
+    ListTransfers {
+        limit: u32,
+    },
+    TransferDecision {
+        transfer_id: String,
+        accept: bool,
+    },
+    PauseTransfer {
+        transfer_id: String,
+    },
+    ResumeTransfer {
+        transfer_id: String,
+    },
+    CancelTransfer {
+        transfer_id: String,
+    },
+    /// Pending pairing and transfer prompts awaiting a local decision.
+    ListPrompts,
+    Audit {
+        limit: u32,
+    },
+    UpdateSettings {
+        settings: SettingsUpdate,
+    },
+    /// Start receiving [`Event`]s on this connection.
+    Subscribe,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SettingsUpdate {
+    pub device_name: Option<String>,
+    pub download_dir: Option<PathBuf>,
+    pub max_bytes_per_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseData {
+    Done,
+    Status(StatusInfo),
+    Devices {
+        devices: Vec<DeviceEntry>,
+    },
+    PairStarted(PairPrompt),
+    Pong {
+        rtt_ms: f64,
+    },
+    TransferStarted {
+        transfer_id: String,
+    },
+    Transfers {
+        transfers: Vec<TransferInfo>,
+    },
+    Prompts {
+        pairs: Vec<PairPrompt>,
+        transfers: Vec<TransferPrompt>,
+    },
+    Audit {
+        events: Vec<AuditEntry>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusInfo {
+    pub api_version: u32,
+    pub version: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub port: u16,
+    pub download_dir: PathBuf,
+    pub discovery_enabled: bool,
+    pub uptime_secs: u64,
+    pub active_connections: usize,
+    pub max_bytes_per_sec: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceEntry {
+    pub device_id: String,
+    pub name: String,
+    pub trusted: bool,
+    /// Currently visible on the LAN via discovery.
+    pub discovered: bool,
+    /// An authenticated QUIC connection is open.
+    pub connected: bool,
+    pub addresses: Vec<String>,
+    pub platform: String,
+    pub version: String,
+    pub capabilities: Vec<String>,
+    pub auto_accept: bool,
+    pub last_seen: Option<i64>,
+    pub rtt_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairPrompt {
+    pub pair_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    /// Six-digit code that must match on both devices.
+    pub code: String,
+    pub initiated_locally: bool,
+    pub remote_addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferPrompt {
+    pub transfer_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    /// First few entry paths, for display.
+    pub preview: Vec<String>,
+    pub destination: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransferInfo {
+    pub id: String,
+    /// `outgoing` or `incoming`.
+    pub direction: String,
+    pub peer: String,
+    pub peer_name: String,
+    /// `awaiting_consent`, `active`, `retrying`, `paused`, `completed`,
+    /// `failed`, `declined` or `cancelled`.
+    pub status: String,
+    pub total_bytes: u64,
+    pub done_bytes: u64,
+    pub file_count: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub error: Option<String>,
+    pub location: String,
+    /// Recent throughput in bytes per second (0 when idle).
+    pub bytes_per_sec: f64,
+}
+
+impl TransferInfo {
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "completed" | "failed" | "declined" | "cancelled"
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub ts: i64,
+    pub device: Option<String>,
+    pub event: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// Device list changed (discovery, trust or connection state).
+    DevicesChanged,
+    PairRequested(PairPrompt),
+    PairFinished {
+        pair_id: String,
+        device_id: String,
+        success: bool,
+        message: String,
+    },
+    TransferRequested(TransferPrompt),
+    TransferUpdated(TransferInfo),
+    /// The subscriber was too slow and missed events; refresh state.
+    Lagged,
+}
+
+/// Messages sent by clients.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "msg", rename_all = "snake_case")]
+pub enum ClientMessage {
+    Hello { token: String, api_version: u32 },
+    Request { id: u64, request: Request },
+}
+
+/// Messages sent by the agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "msg", rename_all = "snake_case")]
+pub enum ServerMessage {
+    Welcome {
+        api_version: u32,
+    },
+    Response {
+        id: u64,
+        #[serde(flatten)]
+        result: ApiResult,
+    },
+    Event {
+        event: Event,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiResult {
+    Ok(ResponseData),
+    Err(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_shape_is_stable() {
+        let m = ClientMessage::Request {
+            id: 3,
+            request: Request::Pair {
+                target: PeerTarget::Address {
+                    addr: "10.0.0.2:47820".into(),
+                },
+            },
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            s,
+            r#"{"msg":"request","id":3,"request":{"cmd":"pair","target":{"kind":"address","addr":"10.0.0.2:47820"}}}"#
+        );
+        let r = ServerMessage::Response {
+            id: 3,
+            result: ApiResult::Err("nope".into()),
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(s, r#"{"msg":"response","id":3,"err":"nope"}"#);
+        assert_eq!(serde_json::from_str::<ServerMessage>(&s).unwrap(), r);
+    }
+}

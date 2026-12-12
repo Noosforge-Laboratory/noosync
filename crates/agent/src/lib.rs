@@ -1,1 +1,287 @@
+//! The Noosync background agent.
+//!
+//! The agent owns the device identity, the trust store, the QUIC endpoint,
+//! discovery and all feature modules. Local clients (desktop app, CLI) talk
+//! to it exclusively through the authenticated local API in `noosync-ipc`;
+//! remote devices talk to it exclusively through authenticated QUIC.
+//!
+//! Feature modules are started on demand: nothing transfer-related runs
+//! until a transfer is requested or offered.
 
+mod connections;
+mod error;
+mod handler;
+mod pairing;
+mod progress;
+mod transfers;
+mod util;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use noosync_core::{Config, Db, Paths};
+use noosync_discovery::{Advertisement, Announcement, Discovery, DiscoveryEvent};
+use noosync_identity::{DeviceId, Identity};
+use noosync_ipc::Event;
+use noosync_network::{Endpoint, PeerConnection, TransportOptions};
+use noosync_permissions::TrustStore;
+use noosync_transfer::TransferStore;
+use tokio::sync::{Notify, broadcast, mpsc};
+
+pub use error::AgentError;
+
+/// Options for starting an agent (all optional overrides of `config.toml`).
+#[derive(Debug, Clone)]
+pub struct AgentOptions {
+    pub paths: Paths,
+    pub port: Option<u16>,
+    pub discovery: Option<bool>,
+    pub device_name: Option<String>,
+    pub transport: TransportOptions,
+}
+
+impl AgentOptions {
+    pub fn new(paths: Paths) -> Self {
+        Self {
+            paths,
+            port: None,
+            discovery: None,
+            device_name: None,
+            transport: TransportOptions::default(),
+        }
+    }
+}
+
+/// Handle to a running agent. Cloning is cheap.
+#[derive(Clone)]
+pub struct Agent {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Agent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Agent")
+            .field("device_id", &self.inner.device_id)
+            .finish()
+    }
+}
+
+pub(crate) struct Inner {
+    pub paths: Paths,
+    pub config: RwLock<Config>,
+    pub device_id: DeviceId,
+    pub endpoint: Endpoint,
+    pub trust: TrustStore,
+    pub transfers: TransferStore,
+    pub events: broadcast::Sender<Event>,
+    pub discovered: Mutex<HashMap<DeviceId, Announcement>>,
+    pub connections: Mutex<HashMap<DeviceId, PeerConnection>>,
+    pub pairing: pairing::PairingState,
+    pub transfer_state: transfers::TransferState,
+    pub progress: progress::ProgressRegistry,
+    pub discovery: Mutex<Option<Discovery>>,
+    pub started: Instant,
+    pub shutdown: Notify,
+}
+
+impl Agent {
+    /// Start the agent: identity, database, QUIC endpoint and (optionally) discovery.
+    pub async fn start(opts: AgentOptions) -> Result<Self, AgentError> {
+        let paths = opts.paths.clone();
+        paths.ensure()?;
+        let mut config = Config::load_or_create(&paths)?;
+        if let Some(p) = opts.port {
+            config.listen_port = p;
+        }
+        if let Some(d) = opts.discovery {
+            config.discovery_enabled = d;
+        }
+        if let Some(n) = opts.device_name.clone() {
+            config.device_name = n;
+        }
+        let identity = Identity::load_or_generate(&paths.identity_dir())?;
+        let db = Db::open(&paths.database_file())?;
+        let trust = TrustStore::new(db.clone())?;
+        let transfers = TransferStore::new(db)?;
+        let endpoint = Endpoint::bind(&identity, config.listen_port, &opts.transport)?;
+        let (events, _) = broadcast::channel(1024);
+        let inner = Arc::new(Inner {
+            paths,
+            config: RwLock::new(config),
+            device_id: identity.device_id(),
+            endpoint,
+            trust,
+            transfers,
+            events,
+            discovered: Mutex::default(),
+            connections: Mutex::default(),
+            pairing: pairing::PairingState::default(),
+            transfer_state: transfers::TransferState::default(),
+            progress: progress::ProgressRegistry::default(),
+            discovery: Mutex::default(),
+            started: Instant::now(),
+            shutdown: Notify::new(),
+        });
+        let agent = Self { inner };
+        tracing::info!(
+            device_id = %agent.inner.device_id,
+            addr = %agent.inner.endpoint.local_addr()?,
+            "agent started"
+        );
+        tokio::spawn(connections::accept_loop(agent.inner.clone()));
+        tokio::spawn(progress::reporter(agent.inner.clone()));
+        if agent.inner.cfg().discovery_enabled {
+            agent.inner.start_discovery()?;
+        }
+        transfers::resume_interrupted(&agent.inner);
+        Ok(agent)
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.inner.device_id
+    }
+
+    pub fn port(&self) -> u16 {
+        self.inner
+            .endpoint
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(0)
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.inner.paths
+    }
+
+    /// Handle one local API request (also used by in-process tests).
+    pub async fn request(
+        &self,
+        req: noosync_ipc::Request,
+    ) -> Result<noosync_ipc::ResponseData, String> {
+        handler::handle(&self.inner, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+
+    /// Serve the local API until shutdown is requested.
+    pub async fn serve_ipc(&self) -> Result<(), AgentError> {
+        let listener = noosync_ipc::Listener::bind(&self.inner.paths)?;
+        let token = noosync_ipc::load_or_create_token(&self.inner.paths.ipc_token_file())?;
+        tracing::info!(address = listener.address(), "local API listening");
+        let handler = Arc::new(handler::IpcHandler(self.inner.clone()));
+        tokio::select! {
+            r = listener.run(handler, token) => r.map_err(AgentError::from),
+            () = self.inner.shutdown.notified() => Ok(()),
+        }
+    }
+
+    /// Resolves when a client requested shutdown.
+    pub async fn wait_shutdown_request(&self) {
+        self.inner.shutdown.notified().await;
+    }
+
+    /// Stop networking and discovery.
+    pub async fn shutdown(&self) {
+        self.inner.transfer_state.shutdown_all();
+        // Let transfer tasks notify peers and record their state.
+        for _ in 0..40 {
+            if self.inner.transfer_state.outgoing_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if let Some(d) = self
+            .inner
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            d.shutdown();
+        }
+        self.inner.endpoint.close();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.inner.endpoint.wait_idle(),
+        )
+        .await;
+        let _ = std::fs::remove_file(self.inner.paths.ipc_socket());
+    }
+}
+
+impl Inner {
+    pub fn cfg(&self) -> Config {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    pub fn local_info(&self) -> noosync_protocol::pb::DeviceInfo {
+        noosync_protocol::pb::DeviceInfo {
+            name: self.cfg().device_name,
+            agent_version: noosync_core::VERSION.to_string(),
+            platform: noosync_protocol::current_platform().to_string(),
+            features: noosync_permissions::Capability::Transfer.bit(),
+        }
+    }
+
+    pub fn start_discovery(self: &Arc<Self>) -> Result<(), AgentError> {
+        let cfg = self.cfg();
+        let (tx, mut rx) = mpsc::channel(64);
+        let ad = Advertisement {
+            device_id: self.device_id,
+            name: cfg.device_name,
+            port: self.endpoint.local_addr()?.port(),
+            version: noosync_core::VERSION.to_string(),
+            platform: noosync_protocol::current_platform().to_string(),
+        };
+        let discovery = Discovery::start(&ad, tx)?;
+        let old = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(discovery);
+        drop(old);
+        let inner = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    DiscoveryEvent::Found(ann) => {
+                        tracing::debug!(device = %ann.device_id.short(), name = %ann.name, "discovered");
+                        let addr = ann
+                            .addresses
+                            .first()
+                            .map(|ip| std::net::SocketAddr::new(*ip, ann.port).to_string());
+                        if inner.trust.is_trusted(ann.device_id).unwrap_or(false) {
+                            let _ = inner.trust.touch(ann.device_id, addr.as_deref());
+                        }
+                        inner
+                            .discovered
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(ann.device_id, ann);
+                    }
+                    DiscoveryEvent::Lost(id) => {
+                        inner
+                            .discovered
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&id);
+                    }
+                }
+                inner.emit(Event::DevicesChanged);
+            }
+        });
+        Ok(())
+    }
+}

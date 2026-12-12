@@ -26,8 +26,14 @@ tracing.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-quinn.workspace = true
-getrandom.workspace = true
+
+clap.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+blake3.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "test-util"] }
+
+[[bin]]
+name = "noosyncd"
+path = "src/main.rs"
