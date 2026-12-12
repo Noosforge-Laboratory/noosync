@@ -686,6 +686,11 @@ pub(crate) async fn acquire_injector(
 }
 
 impl Injector {
+    /// Whether the backend places the pointer at `x`/`y` (else it moves by deltas).
+    pub(crate) fn absolute(&self) -> bool {
+        self.absolute
+    }
+
     /// Returns false when the OS facility stopped.
     pub(crate) async fn send(&self, events: Vec<InputEvent>) -> bool {
         self.handle

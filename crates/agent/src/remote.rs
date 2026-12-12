@@ -306,6 +306,17 @@ pub async fn serve_remote(
 
     let first = screen.frames.borrow().clone();
     let mut desktop = inner.kvm.displays();
+    let desktop_origin = desktop
+        .monitors
+        .iter()
+        .fold(None, |acc: Option<(i32, i32)>, m| {
+            Some(acc.map_or((m.x, m.y), |(x, y)| (x.min(m.x), y.min(m.y))))
+        })
+        .map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
+    // A source that shows one monitor (the Linux portal) says where it is.
+    if let Some([x, y, w, h]) = screen.area() {
+        desktop.monitors = vec![noosync_input::Rect { x, y, w, h }];
+    }
     if desktop.monitors.is_empty()
         && let Some(f) = &first
     {
@@ -389,6 +400,7 @@ pub async fn serve_remote(
         }
     });
     let mut tracker = PressedTracker::default();
+    let mut homed = false;
     let mut writer = writer;
     let reason = loop {
         let body = tokio::select! {
@@ -414,6 +426,47 @@ pub async fn serve_remote(
                     .collect();
                 for ev in &events {
                     tracker.observe(ev);
+                }
+                // A backend that only moves by deltas (Linux portal) first
+                // pushes the pointer into the desktop's top-left corner, then
+                // moves it to the viewer's pointer: from there on the viewer's
+                // deltas keep both in step.
+                if !inj.absolute()
+                    && !homed
+                    && let Some(i) = events
+                        .iter()
+                        .position(|e| matches!(e, InputEvent::Motion { .. }))
+                    && let InputEvent::Motion { x, y, .. } = events[i]
+                {
+                    homed = true;
+                    let (ox, oy) = desktop_origin;
+                    let mut events = events;
+                    let after = events.split_off(i + 1);
+                    events.pop();
+                    let steps = [
+                        events,
+                        vec![InputEvent::Motion {
+                            dx: -100_000.0,
+                            dy: -100_000.0,
+                            x: 0.0,
+                            y: 0.0,
+                        }],
+                        vec![InputEvent::Motion {
+                            dx: x - ox,
+                            dy: y - oy,
+                            x,
+                            y,
+                        }],
+                        after,
+                    ];
+                    let mut ok = true;
+                    for step in steps.into_iter().filter(|s| !s.is_empty()) {
+                        ok = ok && inj.send(step).await;
+                    }
+                    if !ok {
+                        break "input injection stopped";
+                    }
+                    continue;
                 }
                 if !inj.send(events).await {
                     break "input injection stopped";

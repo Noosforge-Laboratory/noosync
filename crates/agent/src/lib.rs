@@ -148,7 +148,7 @@ impl Agent {
         };
         let screen_platform: Arc<dyn noosync_screen::ScreenPlatform> = match opts.screen.clone() {
             Some(s) => s.0,
-            None => Arc::from(noosync_screen::platform()),
+            None => Arc::from(noosync_screen::platform(&paths.data_dir)),
         };
         let inner = Arc::new(Inner {
             paths,

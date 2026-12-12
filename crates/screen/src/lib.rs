@@ -15,6 +15,8 @@ use std::time::Instant;
 pub use codec::{EncodeSettings, Packet, VideoDecoder, VideoEncoder};
 pub use source::{ScreenHandle, ScreenPlatform, ScreenSettings, TestPattern};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod win;
 
@@ -23,7 +25,9 @@ mod win;
 /// Developer aid: `NOOSYNC_SCREEN_TEST_PATTERN=1920x1080` replaces the real
 /// screen with a synthetic moving pattern (for measuring the pipeline and
 /// trying the viewer on machines whose capture backend is not built yet).
-pub fn platform() -> Box<dyn ScreenPlatform> {
+///
+/// `state_dir` keeps the Linux portal's restore token (approve once).
+pub fn platform(state_dir: &std::path::Path) -> Box<dyn ScreenPlatform> {
     if let Some((w, h)) = std::env::var("NOOSYNC_SCREEN_TEST_PATTERN")
         .ok()
         .and_then(|v| {
@@ -39,10 +43,16 @@ pub fn platform() -> Box<dyn ScreenPlatform> {
     }
     #[cfg(windows)]
     {
+        let _ = state_dir;
         Box::new(win::GdiCapture)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
+        Box::new(linux::PortalCapture::new(state_dir))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = state_dir;
         Box::new(source::Unsupported)
     }
 }

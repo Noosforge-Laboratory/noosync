@@ -23,7 +23,13 @@ foreach ($e in $exes) {
 
 # Stop the running agent so its file can be replaced.
 $cli = Join-Path $Target "noosync.exe"
-if (Test-Path $cli) { & $cli shutdown 2>$null | Out-Null; Start-Sleep -Seconds 2 }
+if (Test-Path $cli) {
+  # Not running is fine; a native command's stderr must not stop the script.
+  $ErrorActionPreference = "Continue"
+  & $cli shutdown *> $null
+  $ErrorActionPreference = "Stop"
+  Start-Sleep -Seconds 2
+}
 Get-Process noosyncd -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $Target "noosyncd.exe") } | Stop-Process -Force -ErrorAction SilentlyContinue
 
 foreach ($e in $exes) {
@@ -55,5 +61,6 @@ $s.Save()
 
 Start-Process wscript.exe -ArgumentList "`"$vbs`""
 Start-Sleep -Seconds 4
+$ErrorActionPreference = "Continue"
 & $cli status
 Write-Output "Installed. The agent starts at every logon; the app is in the Start menu as Noosync."

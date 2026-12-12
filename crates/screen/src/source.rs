@@ -38,6 +38,7 @@ pub struct ScreenHandle {
     pub frames: watch::Receiver<Option<Frame>>,
     pub status: watch::Receiver<SourceStatus>,
     stop: Arc<AtomicBool>,
+    area: Arc<std::sync::Mutex<Option<[i32; 4]>>>,
 }
 
 impl ScreenHandle {
@@ -46,19 +47,28 @@ impl ScreenHandle {
         let (ftx, frames) = watch::channel(None);
         let (stx, status) = watch::channel(SourceStatus::Starting);
         let stop = Arc::new(AtomicBool::new(false));
+        let area = Arc::new(std::sync::Mutex::new(None));
         (
             Self {
                 frames,
                 status,
                 stop: stop.clone(),
+                area: area.clone(),
             },
             Producer {
                 frames: ftx,
                 status: stx,
                 stop,
                 seq: 0,
+                area,
             },
         )
+    }
+
+    /// Where the captured picture sits in the desktop's coordinates
+    /// (x, y, width, height), when the source covers one monitor only.
+    pub fn area(&self) -> Option<[i32; 4]> {
+        *self.area.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -74,11 +84,15 @@ pub struct Producer {
     status: watch::Sender<SourceStatus>,
     stop: Arc<AtomicBool>,
     seq: u64,
+    area: Arc<std::sync::Mutex<Option<[i32; 4]>>>,
 }
 
 impl Producer {
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed) || self.frames.is_closed()
+    }
+    pub fn set_area(&self, a: [i32; 4]) {
+        *self.area.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
     }
     pub fn status(&self, s: SourceStatus) {
         let _ = self.status.send(s);

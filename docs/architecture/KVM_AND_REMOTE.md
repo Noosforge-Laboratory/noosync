@@ -36,7 +36,9 @@ released.
 ## Sound ("play its sound here")
 `noosync audio listen <device>`, or "Play its sound here" on a device in the app. The source device must grant `AUDIO` ("Hear my sound"). The source captures its own speaker output: on Linux, a PipeWire stream with `stream.capture.sink` (the default output's monitor); on Windows, WASAPI loopback through `cpal`. It sends 48 kHz stereo 16-bit PCM in 10 ms chunks (~1.5 Mbit/s, no compression yet). The listener plays it through a jitter buffer that starts at 40 ms and trims above 150 ms. While the source is silent it sends empty keepalive chunks. Two devices never play each other's sound at the same time, to prevent an echo loop. Listening is saved and resumed at start, and a dropped link is retried every 3 s. Revoking `AUDIO` ends the session within 1 s.
 
-Measured (13 Dec 2026): a 440 Hz test tone played on Windows was captured from the laptop's own output monitor (peak 0.129), with 39 ms buffered on the laptop.
+Measured (13 Dec 2026):
+- **Windows → laptop:** a 440 Hz test tone played on Windows was captured from the laptop's own output monitor (peak 0.129), with 39 ms buffered on the laptop.
+- **Laptop → Windows:** a test tone played on the laptop showed up in Windows' output loopback at peak 0.143, against 0.000 with nothing playing, with 90 ms buffered on Windows.
 
 ## Reaching devices from anywhere
 Each agent reports every LAN and VPN address it has, including Tailscale `100.64.0.0/10`, in `DeviceInfo.addresses`. Peers learn these on every connection and store them. When connecting, the agent dials the address that worked last, the addresses it discovered on the LAN, and every reported address, all in parallel. So a paired device is reached over Tailscale from another network without any setup.
@@ -80,7 +82,7 @@ host (shares its screen)                          viewer
 **Settings** (`[remote]` in `config.toml`, `noosync remote …`, app): `ask`, `ask_timeout_secs`, `max_fps` (default 30), `bitrate_kbps` (default 8000), `keyframe_secs` (default 10). A viewer can ask for less (`RemoteQuality`) but never for more than the host allows.
 
 ### Current limits (honest list)
-- **Linux host capture is not implemented yet.** It needs the ScreenCast portal plus PipeWire, and building that requires `libpipewire-0.3-dev`, `pkg-config` and `clang`. Linux can already *view* and *control* other machines.
+- **Linux host capture** uses the ScreenCast portal (one monitor, cursor drawn in) and PipeWire shared-memory buffers. The first session shows the system's "share screen" dialog. The portal's restore token is kept in the data directory (`screencast.token`, mode 0600), so later sessions start without asking until the user revokes it. The capture session exists only while someone is viewing. The host reports the captured monitor's rectangle, so the viewer maps the pointer onto that monitor. Pointer control on Linux moves by deltas: at the start of a session the host pushes the pointer to the desktop's top-left corner, then moves it to the viewer's pointer, so the two stay in step. Built and linted. Not yet run on real hardware: the first run needs the user to answer the dialog.
 - **Windows capture uses GDI `BitBlt`**, which works everywhere. DXGI Desktop Duplication (GPU copy, dirty regions) is the planned faster path.
 - **The secure desktop cannot be captured or controlled** by a user-level process (UAC prompts, lock screen); the agent would need to run as a service for that.
 - **No audio, multi-monitor selection, or hardware encoders yet.**
