@@ -3,3 +3,5 @@
 /.noosync-dev/
 *.part
 /spikes/*/target
+/target-windows
+/dist
