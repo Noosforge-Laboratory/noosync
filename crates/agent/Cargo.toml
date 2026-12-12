@@ -21,6 +21,7 @@ noosync-network.workspace = true
 noosync-transfer.workspace = true
 noosync-ipc.workspace = true
 noosync-input.workspace = true
+noosync-screen.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

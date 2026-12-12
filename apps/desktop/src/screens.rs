@@ -223,6 +223,20 @@ fn device_card_body(
                     if ui.button("Ping").clicked() {
                         backend.send(Command::Ping(d.device_id.clone()));
                     }
+                    if ui
+                        .button("Control…")
+                        .on_hover_text("Open its screen in a window and use it with this mouse and keyboard (it must allow you).")
+                        .clicked()
+                    {
+                        ui_state.open_viewer = Some((d.device_id.clone(), d.name.clone(), true));
+                    }
+                    if ui
+                        .button("View screen…")
+                        .on_hover_text("Watch its screen in a window (it must allow you).")
+                        .clicked()
+                    {
+                        ui_state.open_viewer = Some((d.device_id.clone(), d.name.clone(), false));
+                    }
                     if ui.button("Send folder…").clicked() {
                         backend.send(Command::PickAndSend {
                             device_id: d.device_id.clone(),
@@ -280,6 +294,23 @@ fn device_card_body(
                     "CLIPBOARD",
                     "Share clipboard",
                     "Exchange copied text with this device while input sharing is linked.",
+                );
+                permission_toggle(
+                    ui,
+                    d,
+                    backend,
+                    "SCREEN",
+                    "View my screen",
+                    "Let this device watch this screen. You are still asked before each session unless \
+                     you turned that off.",
+                );
+                permission_toggle(
+                    ui,
+                    d,
+                    backend,
+                    "REMOTE",
+                    "Control my screen",
+                    "While viewing, let this device use this computer's mouse and keyboard.",
                 );
             });
         }
@@ -442,15 +473,15 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, _ui_state: &mu
                     .selected_text(label)
                     .width(150.0)
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(current.is_none(), "Nothing").clicked() {
-                            if let Some(n) = current {
-                                backend.send(Command::Kvm {
-                                    enabled: None,
-                                    place: None,
-                                    unplace: Some(n.device_id.clone()),
-                                    clipboard: None,
-                                });
-                            }
+                        if ui.selectable_label(current.is_none(), "Nothing").clicked()
+                            && let Some(n) = current
+                        {
+                            backend.send(Command::Kvm {
+                                enabled: None,
+                                place: None,
+                                unplace: Some(n.device_id.clone()),
+                                clipboard: None,
+                            });
                         }
                         for d in &paired {
                             let sel = current.is_some_and(|n| n.device_id == d.device_id);
@@ -540,10 +571,10 @@ pub fn transfers(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
         "Drop files or folders onto this window to send them to the selected device.",
     );
     let trusted: Vec<&DeviceEntry> = s.devices.iter().filter(|d| d.trusted).collect();
-    if let [only] = trusted.as_slice() {
-        if ui_state.selected_device.is_none() {
-            ui_state.selected_device = Some(only.device_id.clone());
-        }
+    if let [only] = trusted.as_slice()
+        && ui_state.selected_device.is_none()
+    {
+        ui_state.selected_device = Some(only.device_id.clone());
     }
     card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -572,24 +603,22 @@ pub fn transfers(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
             if ui
                 .add_enabled(target.is_some(), egui::Button::new("Files…"))
                 .clicked()
+                && let Some(id) = target.clone()
             {
-                if let Some(id) = target.clone() {
-                    backend.send(Command::PickAndSend {
-                        device_id: id,
-                        folder: false,
-                    });
-                }
+                backend.send(Command::PickAndSend {
+                    device_id: id,
+                    folder: false,
+                });
             }
             if ui
                 .add_enabled(target.is_some(), egui::Button::new("Folder…"))
                 .clicked()
+                && let Some(id) = target
             {
-                if let Some(id) = target {
-                    backend.send(Command::PickAndSend {
-                        device_id: id,
-                        folder: true,
-                    });
-                }
+                backend.send(Command::PickAndSend {
+                    device_id: id,
+                    folder: true,
+                });
             }
         });
         if trusted.is_empty() {
@@ -758,6 +787,62 @@ pub fn settings(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
         ui_state.rate_edit = (st.max_bytes_per_sec / 1024).to_string();
         ui_state.max_file_edit = (st.max_file_size >> 20).to_string();
         ui_state.blocked_edit = st.blocked_extensions.join(" ");
+    }
+    if let Some(r) = &s.remote {
+        card(ui, |ui| {
+            ui.label(RichText::new("Screen sharing (this computer as host)").strong());
+            if !r.supported {
+                ui.label(
+                    RichText::new(format!(
+                        "Sharing this screen is not available on this system yet ({}). \
+                         You can still view and control other devices.",
+                        r.backend
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+            let mut ask = r.ask;
+            if ui
+                .checkbox(&mut ask, "Ask me before every session")
+                .on_hover_text("Recommended. Off: devices with the \"View my screen\" permission connect directly.")
+                .changed()
+            {
+                backend.send(Command::RemoteConfigure { ask: Some(ask), max_fps: None, bitrate_kbps: None });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Frame rate limit");
+                for fps in [15u32, 30, 60] {
+                    if ui
+                        .selectable_label(r.max_fps == fps, format!("{fps} fps"))
+                        .clicked()
+                    {
+                        backend.send(Command::RemoteConfigure {
+                            ask: None,
+                            max_fps: Some(fps),
+                            bitrate_kbps: None,
+                        });
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bandwidth limit");
+                for (kbps, label) in [
+                    (2000u32, "2 Mbit/s"),
+                    (8000, "8 Mbit/s"),
+                    (20000, "20 Mbit/s"),
+                ] {
+                    if ui.selectable_label(r.bitrate_kbps == kbps, label).clicked() {
+                        backend.send(Command::RemoteConfigure {
+                            ask: None,
+                            max_fps: None,
+                            bitrate_kbps: Some(kbps),
+                        });
+                    }
+                }
+            });
+        });
+        ui.add_space(12.0);
     }
     card(ui, |ui| {
         egui::Grid::new("settings")

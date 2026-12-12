@@ -88,6 +88,26 @@ pub enum Request {
         #[serde(default)]
         clipboard: Option<bool>,
     },
+    /// Remote desktop state (sessions hosted and viewed, pending requests).
+    RemoteStatus,
+    /// Answer a [`Event::RemoteRequested`] prompt.
+    RemoteDecision {
+        request_id: String,
+        accept: bool,
+    },
+    /// End a session this device hosts or views with `device_id`.
+    RemoteDisconnect {
+        device_id: String,
+    },
+    /// Change remote desktop settings; `None` fields are left as they are.
+    RemoteConfigure {
+        #[serde(default)]
+        ask: Option<bool>,
+        #[serde(default)]
+        max_fps: Option<u32>,
+        #[serde(default)]
+        bitrate_kbps: Option<u32>,
+    },
     /// Start receiving [`Event`]s on this connection.
     Subscribe,
     Shutdown,
@@ -135,6 +155,7 @@ pub enum ResponseData {
         events: Vec<AuditEntry>,
     },
     Kvm(KvmInfo),
+    Remote(RemoteInfo),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +195,58 @@ pub struct KvmInfo {
     pub rtt_p50_ms: Option<f64>,
     pub rtt_p95_ms: Option<f64>,
     pub rtt_samples: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteSessionInfo {
+    pub device_id: String,
+    pub name: String,
+    /// The viewer may use the mouse and keyboard.
+    pub control: bool,
+    pub since_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemotePrompt {
+    pub request_id: String,
+    pub device_id: String,
+    pub name: String,
+    pub control: bool,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteInfo {
+    /// Screen capture backend (`windows-gdi`, `test-pattern`, `unsupported`, ...).
+    pub backend: String,
+    /// This device can share its screen.
+    pub supported: bool,
+    /// Ask before every incoming session.
+    pub ask: bool,
+    pub max_fps: u32,
+    pub bitrate_kbps: u32,
+    /// Devices watching (or controlling) this screen now.
+    pub hosting: Vec<RemoteSessionInfo>,
+    /// Devices this one is watching now.
+    pub viewing: Vec<RemoteSessionInfo>,
+    pub pending: Vec<RemotePrompt>,
+    pub message: Option<String>,
+}
+
+/// Turns a local connection into a dedicated session stream (after the
+/// token check). The connection then carries Noosync protocol envelopes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AttachRequest {
+    /// View (and optionally control) a paired device's screen.
+    RemoteView {
+        device_id: String,
+        control: bool,
+        #[serde(default)]
+        max_fps: Option<u32>,
+        #[serde(default)]
+        bitrate_kbps: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -291,6 +364,9 @@ pub enum Event {
     TransferRequested(TransferPrompt),
     TransferUpdated(TransferInfo),
     KvmChanged(KvmInfo),
+    /// Another device asks to view (or control) this screen.
+    RemoteRequested(RemotePrompt),
+    RemoteChanged(RemoteInfo),
     /// The subscriber was too slow and missed events; refresh state.
     Lagged,
 }
@@ -299,8 +375,20 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "msg", rename_all = "snake_case")]
 pub enum ClientMessage {
-    Hello { token: String, api_version: u32 },
-    Request { id: u64, request: Request },
+    Hello {
+        token: String,
+        api_version: u32,
+    },
+    Request {
+        id: u64,
+        request: Request,
+    },
+    /// First message of a dedicated session connection (instead of `Hello`).
+    Attach {
+        token: String,
+        api_version: u32,
+        request: AttachRequest,
+    },
 }
 
 /// Messages sent by the agent.

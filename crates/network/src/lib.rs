@@ -127,14 +127,14 @@ impl Endpoint {
             .await
             .map_err(|_| NetworkError::Timeout)??;
         let peer = PeerConnection::from_quinn(conn)?;
-        if let Some(expected) = expected {
-            if peer.peer_id != expected {
-                peer.close(b"unexpected peer");
-                return Err(NetworkError::UnexpectedPeer {
-                    expected,
-                    actual: peer.peer_id,
-                });
-            }
+        if let Some(expected) = expected
+            && peer.peer_id != expected
+        {
+            peer.close(b"unexpected peer");
+            return Err(NetworkError::UnexpectedPeer {
+                expected,
+                actual: peer.peer_id,
+            });
         }
         Ok(peer)
     }

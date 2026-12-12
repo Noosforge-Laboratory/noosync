@@ -378,11 +378,10 @@ async fn capture_main(
                     }),
                     _ => None,
                 };
-                if let (Some(ev), Some(_)) = (ev, activation) {
-                    if events.try_send(CaptureEvent::Input(ev)).is_err() {
+                if let (Some(ev), Some(_)) = (ev, activation)
+                    && events.try_send(CaptureEvent::Input(ev)).is_err() {
                         tracing::debug!("capture consumer is slow; event dropped");
                     }
-                }
             }
         }
     }
@@ -601,11 +600,10 @@ async fn run_session(
                             .read_to_end(&mut buf)
                             .map(|_| buf)
                     });
-                    if let Ok(Ok(Ok(buf))) = tokio::time::timeout(Duration::from_secs(3), read).await {
-                        if let Ok(text) = String::from_utf8(buf) {
+                    if let Ok(Ok(Ok(buf))) = tokio::time::timeout(Duration::from_secs(3), read).await
+                        && let Ok(text) = String::from_utf8(buf) {
                             let _ = c.try_send(ClipboardEvent::Changed(text));
                         }
-                    }
                 }
             }
             t = async { transfers.as_mut()?.next().await }, if transfers.is_some() => {

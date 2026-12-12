@@ -42,6 +42,8 @@ pub struct UiState {
     /// Paired-device cards drawn this frame: (area, device id, name).
     pub drop_targets: Vec<(egui::Rect, String, String)>,
     pub audit_loaded: bool,
+    /// A screen asked to open a viewer: (device id, name, control).
+    pub open_viewer: Option<(String, String, bool)>,
 }
 
 pub struct NoosyncApp {
@@ -49,6 +51,7 @@ pub struct NoosyncApp {
     screen: Screen,
     ui_state: UiState,
     capture: Option<Capture>,
+    viewers: Vec<crate::viewer::Viewer>,
 }
 
 /// Developer aid: `NOOSYNC_DESKTOP_CAPTURE=out.ppm` renders the window for a
@@ -88,6 +91,7 @@ impl NoosyncApp {
             screen,
             ui_state: UiState::default(),
             capture,
+            viewers: Vec::new(),
         }
     }
 }
@@ -185,6 +189,32 @@ impl eframe::App for NoosyncApp {
                     agent_offline(ui, s.connection_error.as_deref(), &self.backend);
                     return;
                 }
+                // Always visible while someone watches or controls this screen.
+                if let Some(r) = &s.remote {
+                    for h in &r.hosting {
+                        egui::Frame::new()
+                            .fill(theme::WARN.gamma_multiply(0.25))
+                            .inner_margin(egui::Margin::same(8))
+                            .corner_radius(6.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if h.control {
+                                            format!("{} is controlling this screen", h.name)
+                                        } else {
+                                            format!("{} is viewing this screen", h.name)
+                                        })
+                                        .strong(),
+                                    );
+                                    if ui.button("Disconnect").clicked() {
+                                        self.backend
+                                            .send(Command::RemoteDisconnect(h.device_id.clone()));
+                                    }
+                                });
+                            });
+                        ui.add_space(8.0);
+                    }
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.screen {
@@ -209,8 +239,43 @@ impl eframe::App for NoosyncApp {
                     });
             });
 
+        let remote_prompt = s.remote.as_ref().and_then(|r| r.pending.first().cloned());
         // Pairing prompt (one at a time).
-        if let Some(p) = s.pair_prompts.first().cloned() {
+        if let Some(p) = remote_prompt {
+            egui::Modal::new(egui::Id::unique(("remote", &p.request_id))).show(&ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new("Screen sharing request").size(18.0).strong());
+                ui.label(if p.control {
+                    format!("{} wants to see and control this screen.", p.name)
+                } else {
+                    format!("{} wants to see this screen.", p.name)
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Declined automatically in {} s. You can end the session at any time.",
+                        p.expires_in_secs
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Allow").strong()).clicked() {
+                        self.backend.send(Command::RemoteDecision {
+                            request_id: p.request_id.clone(),
+                            accept: true,
+                        });
+                    }
+                    if ui.button("Decline").clicked() {
+                        self.backend.send(Command::RemoteDecision {
+                            request_id: p.request_id.clone(),
+                            accept: false,
+                        });
+                    }
+                });
+            });
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else if let Some(p) = s.pair_prompts.first().cloned() {
             egui::Modal::new(egui::Id::unique(("pair", &p.pair_id))).show(&ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(RichText::new(if p.initiated_locally { "Pairing" } else { "Pairing request" }).size(18.0).strong());
@@ -350,6 +415,27 @@ impl eframe::App for NoosyncApp {
         if any_active {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        if let Some((id, name, control)) = self.ui_state.open_viewer.take() {
+            if let Some(v) = self
+                .viewers
+                .iter_mut()
+                .find(|v| v.device_id == id && v.open)
+            {
+                v.send_input = control;
+            } else {
+                self.viewers.push(crate::viewer::Viewer::spawn(
+                    &ctx,
+                    self.backend.paths.clone(),
+                    id,
+                    name,
+                    control,
+                ));
+            }
+        }
+        for v in &mut self.viewers {
+            v.show(&ctx);
+        }
+        self.viewers.retain(|v| v.open);
         self.handle_capture(&ctx);
     }
 }

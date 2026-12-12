@@ -1,5 +1,7 @@
 //! `noosync` — command-line client for the Noosync agent.
 
+mod view;
+
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -92,18 +94,37 @@ enum Cmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
-    /// Give a paired device a permission: input, clipboard, transfer.
-    /// Input lets that device control this computer's mouse and keyboard.
+    /// Give a paired device a permission: input, clipboard, transfer,
+    /// screen, remote. `input` lets it drive this mouse and keyboard (KVM);
+    /// `screen` lets it view this screen; `remote` lets a viewer control it.
     Allow {
         device: String,
-        #[arg(required = true, value_parser = ["input", "clipboard", "transfer"])]
+        #[arg(required = true, value_parser = PERMISSIONS)]
         permissions: Vec<String>,
     },
     /// Take permissions away from a paired device.
     Deny {
         device: String,
-        #[arg(required = true, value_parser = ["input", "clipboard", "transfer"])]
+        #[arg(required = true, value_parser = PERMISSIONS)]
         permissions: Vec<String>,
+    },
+    /// Remote desktop: sessions, pending requests and settings of this device.
+    Remote {
+        #[command(subcommand)]
+        action: Option<RemoteAction>,
+    },
+    /// Watch a paired device's screen without a window and report frame
+    /// rate, bandwidth, decode time and latency (a measurement tool; the
+    /// desktop app is the real viewer).
+    View {
+        device: String,
+        /// How long to watch.
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+        #[arg(long)]
+        fps: Option<u32>,
+        #[arg(long)]
+        kbps: Option<u32>,
     },
     /// Share this computer's mouse and keyboard with neighbouring devices.
     Kvm {
@@ -450,6 +471,69 @@ async fn run(cli: Cli) -> Result<()> {
             }
             print_kvm(&k);
         }
+        Cmd::Remote { action } => {
+            let action = action.unwrap_or(RemoteAction::Status);
+            let accept = matches!(action, RemoteAction::Accept { .. });
+            let req = match action {
+                RemoteAction::Status => Request::RemoteStatus,
+                RemoteAction::Accept { request_id } | RemoteAction::Decline { request_id }
+                    if request_id.is_none() =>
+                {
+                    let ResponseData::Remote(r) = client.call(Request::RemoteStatus).await? else {
+                        bail!("unexpected reply")
+                    };
+                    let [p] = r.pending.as_slice() else {
+                        bail!("{} pending requests; give the id", r.pending.len())
+                    };
+                    Request::RemoteDecision {
+                        request_id: p.request_id.clone(),
+                        accept,
+                    }
+                }
+                RemoteAction::Accept { request_id } => Request::RemoteDecision {
+                    request_id: request_id.unwrap_or_default(),
+                    accept: true,
+                },
+                RemoteAction::Decline { request_id } => Request::RemoteDecision {
+                    request_id: request_id.unwrap_or_default(),
+                    accept: false,
+                },
+                RemoteAction::Disconnect { device } => {
+                    let d = resolve_device(&client, &device).await?;
+                    Request::RemoteDisconnect {
+                        device_id: d.device_id,
+                    }
+                }
+                RemoteAction::Ask { state } => Request::RemoteConfigure {
+                    ask: Some(state == "on"),
+                    max_fps: None,
+                    bitrate_kbps: None,
+                },
+                RemoteAction::Quality { fps, kbps } => Request::RemoteConfigure {
+                    ask: None,
+                    max_fps: fps,
+                    bitrate_kbps: kbps,
+                },
+            };
+            match client.call(req).await? {
+                ResponseData::Remote(r) => {
+                    if json {
+                        return print_json(&r);
+                    }
+                    print_remote(&r);
+                }
+                _ => println!("done"),
+            }
+        }
+        Cmd::View {
+            device,
+            seconds,
+            fps,
+            kbps,
+        } => {
+            let d = resolve_device(&client, &device).await?;
+            view::run(&paths, &d.device_id, &d.name, seconds, fps, kbps, json).await?;
+        }
         Cmd::Ping { device } => {
             let d = resolve_device(&client, &device).await?;
             let ResponseData::Pong { rtt_ms } = client
@@ -543,6 +627,32 @@ async fn devices(client: &Client) -> Result<Vec<DeviceEntry>> {
 }
 
 /// Match by full ID, unique ID prefix (≥ 4 chars) or unique name.
+const PERMISSIONS: [&str; 5] = ["input", "clipboard", "transfer", "screen", "remote"];
+
+#[derive(Debug, Subcommand)]
+enum RemoteAction {
+    /// Show sessions and pending requests (default).
+    Status,
+    /// Accept the pending request (or the one with this id).
+    Accept { request_id: Option<String> },
+    /// Decline the pending request (or the one with this id).
+    Decline { request_id: Option<String> },
+    /// End the session with a device (hosted or viewed).
+    Disconnect { device: String },
+    /// Ask before every incoming session (recommended) or not.
+    Ask {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Upper bounds for sessions hosted here.
+    Quality {
+        #[arg(long)]
+        fps: Option<u32>,
+        #[arg(long)]
+        kbps: Option<u32>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum KvmAction {
     /// Show input sharing state (default).
@@ -564,6 +674,63 @@ enum KvmAction {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+}
+
+fn print_remote(r: &noosync_ipc::RemoteInfo) {
+    println!(
+        "Screen sharing {}{}",
+        r.backend,
+        if r.supported {
+            ""
+        } else {
+            " (not supported on this device yet)"
+        }
+    );
+    println!(
+        "Ask first      {}",
+        if r.ask {
+            "yes"
+        } else {
+            "no (devices with the screen permission connect directly)"
+        }
+    );
+    println!(
+        "Limits         {} fps, {} kbit/s",
+        r.max_fps, r.bitrate_kbps
+    );
+    for s in &r.hosting {
+        println!(
+            "Watching you   {} ({}) for {} s{}",
+            s.name,
+            short(&s.device_id),
+            s.since_secs,
+            if s.control { ", with control" } else { "" }
+        );
+    }
+    for s in &r.viewing {
+        println!(
+            "You watch      {} ({}) for {} s",
+            s.name,
+            short(&s.device_id),
+            s.since_secs
+        );
+    }
+    for p in &r.pending {
+        println!(
+            "Request        {} wants to {} (id {}, {} s left): noosync remote accept|decline",
+            p.name,
+            if p.control {
+                "control this screen"
+            } else {
+                "view this screen"
+            },
+            p.request_id,
+            p.expires_in_secs
+        );
+    }
+    if let Some(m) = &r.message {
+        println!("Note           {m}");
+    }
 }
 
 fn print_kvm(k: &noosync_ipc::KvmInfo) {
@@ -778,18 +945,17 @@ async fn wait_pair(
             message,
             ..
         } = e
+            && pair_id == p.pair_id
         {
-            if pair_id == p.pair_id {
-                if json {
-                    print_json(&serde_json::json!({ "success": success, "message": message }))?;
-                } else {
-                    println!("{message}");
-                }
-                if success {
-                    return Ok(());
-                }
-                bail!("pairing failed");
+            if json {
+                print_json(&serde_json::json!({ "success": success, "message": message }))?;
+            } else {
+                println!("{message}");
             }
+            if success {
+                return Ok(());
+            }
+            bail!("pairing failed");
         }
     }
 }

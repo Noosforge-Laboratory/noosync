@@ -196,18 +196,16 @@ async fn capture(p: &dyn Platform, edge: Edge) {
             }
             None => {}
         }
-        if release {
-            if let Some((t, n, dx, dy, keys)) = active.take() {
-                println!(
-                    "  {n} motions (sum {dx:.0}, {dy:.0}), {keys} key events in {:?}",
-                    t.elapsed()
-                );
-                let (x, y) = desktop.point_on_edge(edge, 0.5);
-                h.cmd.send(CaptureCmd::Release { x, y }).await.unwrap();
-                println!("  released");
-                if rounds >= 3 {
-                    return;
-                }
+        if release && let Some((t, n, dx, dy, keys)) = active.take() {
+            println!(
+                "  {n} motions (sum {dx:.0}, {dy:.0}), {keys} key events in {:?}",
+                t.elapsed()
+            );
+            let (x, y) = desktop.point_on_edge(edge, 0.5);
+            h.cmd.send(CaptureCmd::Release { x, y }).await.unwrap();
+            println!("  released");
+            if rounds >= 3 {
+                return;
             }
         }
     }

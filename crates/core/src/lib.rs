@@ -9,7 +9,7 @@ pub mod logging;
 pub mod paths;
 pub mod util;
 
-pub use config::{Config, KvmConfig, KvmNeighbor, TransferConfig};
+pub use config::{Config, KvmConfig, KvmNeighbor, RemoteConfig, TransferConfig};
 pub use db::Db;
 pub use paths::Paths;
 

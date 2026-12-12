@@ -24,6 +24,7 @@ pub struct State {
     pub transfer_prompts: Vec<TransferPrompt>,
     pub audit: Vec<noosync_ipc::AuditEntry>,
     pub kvm: Option<KvmInfo>,
+    pub remote: Option<noosync_ipc::RemoteInfo>,
     pub notices: Vec<Notice>,
     pub busy: bool,
 }
@@ -76,6 +77,16 @@ pub enum Command {
         unplace: Option<String>,
         clipboard: Option<bool>,
     },
+    RemoteDecision {
+        request_id: String,
+        accept: bool,
+    },
+    RemoteDisconnect(String),
+    RemoteConfigure {
+        ask: Option<bool>,
+        max_fps: Option<u32>,
+        bitrate_kbps: Option<u32>,
+    },
     Settings(SettingsUpdate),
     PickDownloadDir,
     LoadAudit,
@@ -84,6 +95,7 @@ pub enum Command {
 #[derive(Clone)]
 pub struct Backend {
     pub state: Arc<Mutex<State>>,
+    pub paths: Paths,
     tx: mpsc::Sender<Command>,
 }
 
@@ -94,6 +106,7 @@ impl Backend {
         // clicks are dropped rather than queued without limit.
         let (tx, rx) = mpsc::channel(64);
         let st = state.clone();
+        let agent_paths = paths.clone();
         let spawned = std::thread::Builder::new()
             .name("noosync-ui-backend".into())
             .spawn(move || {
@@ -112,7 +125,11 @@ impl Backend {
         if let Err(e) = spawned {
             lock(&state).connection_error = Some(format!("cannot start worker: {e}"));
         }
-        Self { state, tx }
+        Self {
+            state,
+            paths: agent_paths,
+            tx,
+        }
     }
 
     pub fn send(&self, cmd: Command) {
@@ -218,7 +235,11 @@ async fn refresh_all(client: &Client, state: &Mutex<State>) -> Result<(), noosyn
     let transfers = client.call(Request::ListTransfers { limit: 200 }).await?;
     let prompts = client.call(Request::ListPrompts).await?;
     let kvm = client.call(Request::KvmStatus).await?;
+    let remote = client.call(Request::RemoteStatus).await?;
     let mut s = lock(state);
+    if let ResponseData::Remote(r) = remote {
+        s.remote = Some(r);
+    }
     if let ResponseData::Kvm(k) = kvm {
         s.kvm = Some(k);
     }
@@ -330,6 +351,12 @@ async fn handle_event(
             }
         }
         Event::KvmChanged(k) => lock(state).kvm = Some(k),
+        Event::RemoteChanged(r) => lock(state).remote = Some(r),
+        Event::RemoteRequested(_) => {
+            if let ResponseData::Remote(r) = client.call(Request::RemoteStatus).await? {
+                lock(state).remote = Some(r);
+            }
+        }
         Event::Lagged => refresh_all(client, state).await?,
     }
     Ok(())
@@ -413,6 +440,33 @@ async fn run_command(
             client
                 .call(Request::CancelTransfer { transfer_id: id })
                 .await?;
+        }
+        Command::RemoteDecision { request_id, accept } => {
+            if let Some(r) = lock(state).remote.as_mut() {
+                r.pending.retain(|p| p.request_id != request_id);
+            }
+            client
+                .call(Request::RemoteDecision { request_id, accept })
+                .await?;
+        }
+        Command::RemoteDisconnect(device_id) => {
+            client.call(Request::RemoteDisconnect { device_id }).await?;
+        }
+        Command::RemoteConfigure {
+            ask,
+            max_fps,
+            bitrate_kbps,
+        } => {
+            if let ResponseData::Remote(r) = client
+                .call(Request::RemoteConfigure {
+                    ask,
+                    max_fps,
+                    bitrate_kbps,
+                })
+                .await?
+            {
+                lock(state).remote = Some(r);
+            }
         }
         Command::Revoke(id) => {
             client.call(Request::Revoke { device_id: id }).await?;

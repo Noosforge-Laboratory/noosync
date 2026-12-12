@@ -30,6 +30,14 @@ message Envelope {
     InputKeepalive input_keepalive = 55;
     InputAck input_ack = 56;
     ClipboardText clipboard_text = 57;
+    RemoteOpen remote_open = 60;
+    RemoteAccept remote_accept = 61;
+    VideoFrame video_frame = 62;
+    RemoteKeyframe remote_keyframe = 63;
+    RemoteQuality remote_quality = 64;
+    RemoteAck remote_ack = 65;
+    RemoteStats remote_stats = 66;
+    RemoteEnd remote_end = 67;
   }
 }
 
@@ -146,6 +154,10 @@ enum ErrorCode {
   ERROR_CODE_INPUT_BUSY = 14;
   // The local OS refused input injection (permission dialog declined).
   ERROR_CODE_INPUT_UNAVAILABLE = 15;
+  // Screen capture failed or is unavailable on the host.
+  ERROR_CODE_SCREEN_UNAVAILABLE = 16;
+  ERROR_CODE_REMOTE_BUSY = 17;
+  ERROR_CODE_REMOTE_DECLINED = 18;
 }
 
 message Error {
@@ -217,3 +229,42 @@ message InputKeepalive {}
 message ClipboardText {
   string text = 1;
 }
+
+// ------------------------------------------------------------ remote desktop
+// The viewer opens a bidirectional stream with RemoteOpen. The host requires
+// SCREEN (plus REMOTE for control) and, by default, asks its user to accept
+// every session. Host -> viewer: RemoteAccept, then VideoFrame / RemoteStats.
+// Viewer -> host: InputBatch (absolute coordinates in the host desktop),
+// RemoteAck, RemoteKeyframe, RemoteQuality, RemoteEnd. The host only encodes
+// a new frame once the previous one is written, so a slow link drops frames
+// instead of queueing them (latency stays bounded).
+
+message RemoteOpen {
+  bool control = 1;
+  uint32 max_fps = 2;
+  uint32 bitrate_kbps = 3;
+}
+
+message RemoteAccept {
+  repeated DisplayRect displays = 1;
+  bool control = 2;
+  string codec = 3; // "h264"
+  // Why control was not granted when it was asked for.
+  string note = 4;
+}
+
+message VideoFrame {
+  bytes data = 1;      // H.264 Annex B access unit
+  bool keyframe = 2;
+  uint64 seq = 3;
+  uint64 capture_us = 4; // host clock, echoed in RemoteAck
+  uint32 width = 5;
+  uint32 height = 6;
+}
+
+message RemoteKeyframe {}
+message RemoteQuality { uint32 max_fps = 1; uint32 bitrate_kbps = 2; }
+message RemoteAck { uint64 seq = 1; uint64 capture_us = 2; }
+// Host -> viewer, about once per second.
+message RemoteStats { float fps = 1; float kbps = 2; float latency_ms = 3; float encode_ms = 4; }
+message RemoteEnd { string reason = 1; }

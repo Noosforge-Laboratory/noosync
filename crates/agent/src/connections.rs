@@ -119,6 +119,7 @@ async fn dispatch_stream(
     // by file transfer.
     let needed = match &body {
         Body::InputOpen(_) => Capability::Input,
+        Body::RemoteOpen(_) => Capability::Screen,
         _ => Capability::Transfer,
     };
     if let Err(denied) = inner.trust.authorize(peer, needed)? {
@@ -141,6 +142,7 @@ async fn dispatch_stream(
             crate::transfers::handle_file(inner, conn, send, recv, header).await
         }
         Body::InputOpen(open) => crate::kvm::serve_input(inner, peer, send, recv, open).await,
+        Body::RemoteOpen(open) => crate::remote::serve_remote(inner, peer, send, recv, open).await,
         Body::Ping(p) => {
             write_envelope(
                 &mut send,
@@ -180,12 +182,11 @@ fn candidates(inner: &Inner, peer: DeviceId) -> Vec<SocketAddr> {
                 .map(|ip| SocketAddr::new(*ip, ann.port)),
         );
     }
-    if let Ok(Some(dev)) = inner.trust.get(peer) {
-        if let Some(addr) = dev.last_addr.and_then(|a| a.parse().ok()) {
-            if !out.contains(&addr) {
-                out.push(addr);
-            }
-        }
+    if let Ok(Some(dev)) = inner.trust.get(peer)
+        && let Some(addr) = dev.last_addr.and_then(|a| a.parse().ok())
+        && !out.contains(&addr)
+    {
+        out.push(addr);
     }
     out
 }

@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use noosync_core::Paths;
+use std::pin::Pin;
+
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::api::{
-    API_VERSION, ApiResult, ClientMessage, Event, Request, ResponseData, ServerMessage,
+    API_VERSION, ApiResult, AttachRequest, ClientMessage, Event, Request, ResponseData,
+    ServerMessage,
 };
 use crate::frame::{read_json, write_json};
 use crate::{IpcError, Token};
@@ -19,6 +22,24 @@ pub trait Handler: Send + Sync + 'static {
     fn handle(&self, request: Request)
     -> impl Future<Output = Result<ResponseData, String>> + Send;
     fn subscribe(&self) -> broadcast::Receiver<Event>;
+    /// Serve a dedicated session connection. The default refuses it.
+    fn attach(&self, request: AttachRequest, io: LocalIo) -> impl Future<Output = ()> + Send {
+        let _ = (request, io);
+        async {}
+    }
+}
+
+/// Both halves of an authenticated local connection handed to
+/// [`Handler::attach`].
+pub struct LocalIo {
+    pub reader: Pin<Box<dyn AsyncRead + Send>>,
+    pub writer: Pin<Box<dyn AsyncWrite + Send>>,
+}
+
+impl std::fmt::Debug for LocalIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalIo")
+    }
 }
 
 const MAX_CONNECTIONS: usize = 32;
@@ -41,6 +62,23 @@ where
         .map_err(|_| IpcError::Unauthorized)??;
     match hello {
         ClientMessage::Hello { token: t, .. } if token.matches(&t) => {}
+        ClientMessage::Attach {
+            token: t, request, ..
+        } if token.matches(&t) => {
+            write_json(
+                &mut writer,
+                &ServerMessage::Welcome {
+                    api_version: API_VERSION,
+                },
+            )
+            .await?;
+            let io = LocalIo {
+                reader: Box::pin(reader),
+                writer: Box::pin(writer),
+            };
+            handler.attach(request, io).await;
+            return Ok(());
+        }
         _ => {
             let _ = write_json(
                 &mut writer,

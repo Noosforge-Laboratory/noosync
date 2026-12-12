@@ -356,11 +356,10 @@ impl ReceivePlan {
             .await
             .map_err(|e| TransferError::io(&part, e))?;
         let file = file.into_std().await;
-        if let Ok(secs) = u64::try_from(entry.modified_unix) {
-            if secs > 0 {
-                let _ =
-                    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
-            }
+        if let Ok(secs) = u64::try_from(entry.modified_unix)
+            && secs > 0
+        {
+            let _ = file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
         }
         drop(file);
         self.finalize(entry, &part)

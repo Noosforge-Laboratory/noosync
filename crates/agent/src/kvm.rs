@@ -58,7 +58,7 @@ pub(crate) struct KvmState {
     clip: ClipHub,
 }
 
-struct Injector {
+pub(crate) struct Injector {
     handle: InjectHandle,
     absolute: bool,
 }
@@ -118,6 +118,11 @@ impl KvmState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(peer, problem);
+    }
+
+    /// Current monitor layout (empty if unknown).
+    pub fn displays(&self) -> Desktop {
+        self.platform.displays().unwrap_or_default()
     }
 
     /// End the session of a controller that lost the `INPUT` permission.
@@ -191,7 +196,7 @@ impl Inner {
         self.emit(Event::KvmChanged(self.kvm_info()));
     }
 
-    fn now_us(&self) -> u64 {
+    pub(crate) fn now_us(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 }
@@ -229,7 +234,7 @@ pub fn reconfigure(inner: &Arc<Inner>) {
 
 // ===================================================================== wire
 
-fn rects_to_pb(d: &Desktop) -> Vec<pb::DisplayRect> {
+pub(crate) fn rects_to_pb(d: &Desktop) -> Vec<pb::DisplayRect> {
     d.monitors
         .iter()
         .map(|r| pb::DisplayRect {
@@ -272,7 +277,7 @@ fn event_to_pb(ev: &InputEvent) -> pb::InputEventMsg {
     pb::InputEventMsg { kind: Some(kind) }
 }
 
-fn event_from_pb(m: &pb::InputEventMsg) -> Option<InputEvent> {
+pub(crate) fn event_from_pb(m: &pb::InputEventMsg) -> Option<InputEvent> {
     use pb::input_event_msg::Kind;
     let finite = |v: f32| v.is_finite().then_some(v);
     Some(match m.kind.as_ref()? {
@@ -439,33 +444,14 @@ pub async fn serve_input(
     recv: RecvStream,
     _open: pb::InputOpen,
 ) -> Result<(), AgentError> {
-    let Ok(mut guard) = inner.kvm.injector.try_lock() else {
-        write_envelope(
-            &mut send,
-            &pb::Envelope::error(pb::ErrorCode::InputBusy, "another device is in control"),
-        )
-        .await?;
-        let _ = send.finish();
-        return Ok(());
-    };
-    // Start (or reuse) the OS injection facility.
-    if guard.as_ref().is_none_or(|i| i.handle.cmd.is_closed()) {
-        *guard = None;
-        match start_injector(&inner).await {
-            Ok(i) => *guard = Some(i),
-            Err(msg) => {
-                inner.kvm.update(|i| i.message = Some(msg.clone()));
-                inner.kvm_changed();
-                write_envelope(
-                    &mut send,
-                    &pb::Envelope::error(pb::ErrorCode::InputUnavailable, msg),
-                )
-                .await?;
-                let _ = send.finish();
-                return Ok(());
-            }
+    let mut guard = match acquire_injector(&inner).await {
+        Ok(g) => g,
+        Err((code, msg)) => {
+            write_envelope(&mut send, &pb::Envelope::error(code, msg)).await?;
+            let _ = send.finish();
+            return Ok(());
         }
-    }
+    };
     let Some(injector) = guard.as_ref() else {
         return Ok(());
     };
@@ -585,7 +571,46 @@ pub async fn serve_input(
     Ok(())
 }
 
-async fn release(injector: &Injector, tracker: &mut PressedTracker) {
+pub(crate) type InjectorGuard<'a> = tokio::sync::MutexGuard<'a, Option<Injector>>;
+
+/// Take the (single) right to inject input on this device, starting the OS
+/// facility if needed. Shared by KVM and remote control, so only one
+/// remote device drives this machine at a time.
+pub(crate) async fn acquire_injector(
+    inner: &Arc<Inner>,
+) -> Result<InjectorGuard<'_>, (pb::ErrorCode, String)> {
+    let Ok(mut guard) = inner.kvm.injector.try_lock() else {
+        return Err((
+            pb::ErrorCode::InputBusy,
+            "another device is controlling this computer".into(),
+        ));
+    };
+    if guard.as_ref().is_none_or(|i| i.handle.cmd.is_closed()) {
+        *guard = None;
+        match start_injector(inner).await {
+            Ok(i) => *guard = Some(i),
+            Err(msg) => {
+                inner.kvm.update(|i| i.message = Some(msg.clone()));
+                inner.kvm_changed();
+                return Err((pb::ErrorCode::InputUnavailable, msg));
+            }
+        }
+    }
+    Ok(guard)
+}
+
+impl Injector {
+    /// Returns false when the OS facility stopped.
+    pub(crate) async fn send(&self, events: Vec<InputEvent>) -> bool {
+        self.handle
+            .cmd
+            .send(InjectCmd::Events(events))
+            .await
+            .is_ok()
+    }
+}
+
+pub(crate) async fn release(injector: &Injector, tracker: &mut PressedTracker) {
     let rel = tracker.drain_releases();
     if !rel.is_empty() {
         let _ = injector.handle.cmd.send(InjectCmd::Events(rel)).await;
@@ -913,13 +938,12 @@ async fn controller(inner: Arc<Inner>) {
                 Some(LinkMsg::Down(peer, why)) => {
                     links.remove(&peer);
                     inner.kvm.set_problem(peer, Some(why));
-                    if active.as_ref().is_some_and(|a| a.peer == peer) {
-                        if let Some(a) = active.take() {
+                    if active.as_ref().is_some_and(|a| a.peer == peer)
+                        && let Some(a) = active.take() {
                             let (rx, ry) = local.point_on_edge(a.edge, 0.5);
                             let _ = capture.cmd.send(CaptureCmd::Release { x: rx, y: ry }).await;
                             set_armed(&inner);
                         }
-                    }
                     inner.kvm_changed();
                 }
                 Some(LinkMsg::Body(Body::InputAck(ack))) => {
@@ -930,11 +954,10 @@ async fn controller(inner: Arc<Inner>) {
                 None => return fail("input links stopped".into()),
             },
             _ = keepalive.tick() => {
-                if let Some(a) = &active {
-                    if let Some(l) = links.get(&a.peer) {
+                if let Some(a) = &active
+                    && let Some(l) = links.get(&a.peer) {
                         let _ = l.out.try_send(pb::Envelope::new(Body::InputKeepalive(pb::InputKeepalive {})));
                     }
-                }
             }
         }
     }

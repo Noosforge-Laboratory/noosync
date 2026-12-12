@@ -9,9 +9,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::api::{
-    API_VERSION, ApiResult, ClientMessage, Event, Request, ResponseData, ServerMessage,
+    API_VERSION, ApiResult, AttachRequest, ClientMessage, Event, Request, ResponseData,
+    ServerMessage,
 };
 use crate::frame::{read_json, write_json};
+use crate::server::LocalIo;
 use crate::{IpcError, read_token};
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<ApiResult>>>>;
@@ -59,6 +61,65 @@ impl Client {
                 }
             };
             Self::handshake(stream, token.as_str()).await
+        }
+    }
+
+    /// Open a dedicated session connection (for example a remote desktop
+    /// view). After this returns, the connection carries protocol envelopes.
+    pub async fn attach(paths: &Paths, request: AttachRequest) -> Result<LocalIo, IpcError> {
+        let token = read_token(&paths.ipc_token_file())?;
+        #[cfg(unix)]
+        {
+            let sock = paths.ipc_socket();
+            let stream = tokio::net::UnixStream::connect(&sock)
+                .await
+                .map_err(|_| IpcError::NotRunning(sock.display().to_string()))?;
+            Self::attach_over(stream, token.as_str(), request).await
+        }
+        #[cfg(windows)]
+        {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            let name = paths.ipc_pipe_name();
+            let mut attempts = 0;
+            let stream = loop {
+                match ClientOptions::new().open(&name) {
+                    Ok(s) => break s,
+                    Err(e) if e.raw_os_error() == Some(231) && attempts < 20 => {
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(_) => return Err(IpcError::NotRunning(name)),
+                }
+            };
+            Self::attach_over(stream, token.as_str(), request).await
+        }
+    }
+
+    /// [`Client::attach`] over an established stream.
+    pub async fn attach_over<S>(
+        stream: S,
+        token: &str,
+        request: AttachRequest,
+    ) -> Result<LocalIo, IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        write_json(
+            &mut writer,
+            &ClientMessage::Attach {
+                token: token.to_string(),
+                api_version: API_VERSION,
+                request,
+            },
+        )
+        .await?;
+        match read_json::<_, ServerMessage>(&mut reader).await? {
+            ServerMessage::Welcome { .. } => Ok(LocalIo {
+                reader: Box::pin(reader),
+                writer: Box::pin(writer),
+            }),
+            _ => Err(IpcError::Unauthorized),
         }
     }
 

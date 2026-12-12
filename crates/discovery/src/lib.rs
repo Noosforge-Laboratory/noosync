@@ -238,10 +238,10 @@ mod tests {
         let _db = Discovery::start(&ad(b, 40002), tx_b).unwrap();
         let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(DiscoveryEvent::Found(ann)) = rx_a.recv().await {
-                    if ann.device_id == b {
-                        return ann;
-                    }
+                if let Some(DiscoveryEvent::Found(ann)) = rx_a.recv().await
+                    && ann.device_id == b
+                {
+                    return ann;
                 }
             }
         })

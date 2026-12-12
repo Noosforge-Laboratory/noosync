@@ -10,6 +10,7 @@ mod backend;
 mod components;
 mod screens;
 mod theme;
+mod viewer;
 
 use std::path::PathBuf;
 

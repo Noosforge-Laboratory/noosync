@@ -14,6 +14,7 @@ mod handler;
 mod kvm;
 mod pairing;
 mod progress;
+mod remote;
 mod transfers;
 mod util;
 
@@ -42,6 +43,18 @@ pub struct AgentOptions {
     pub transport: TransportOptions,
     /// Input backend override (tests use the mock platform).
     pub input: Option<InputPlatform>,
+    /// Screen capture override (tests use a test pattern).
+    pub screen: Option<ScreenSource>,
+}
+
+/// A screen capture platform shared with the agent.
+#[derive(Clone)]
+pub struct ScreenSource(pub Arc<dyn noosync_screen::ScreenPlatform>);
+
+impl std::fmt::Debug for ScreenSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.name())
+    }
 }
 
 /// An input platform shared with the agent.
@@ -63,6 +76,7 @@ impl AgentOptions {
             device_name: None,
             transport: TransportOptions::default(),
             input: None,
+            screen: None,
         }
     }
 }
@@ -94,6 +108,7 @@ pub(crate) struct Inner {
     pub pairing: pairing::PairingState,
     pub transfer_state: transfers::TransferState,
     pub kvm: kvm::KvmState,
+    pub remote: remote::RemoteState,
     pub progress: progress::ProgressRegistry,
     pub discovery: Mutex<Option<Discovery>>,
     pub started: Instant,
@@ -127,6 +142,10 @@ impl Agent {
             Some(p) => p.0,
             None => Arc::from(noosync_input::platform(&paths.data_dir)),
         };
+        let screen_platform: Arc<dyn noosync_screen::ScreenPlatform> = match opts.screen.clone() {
+            Some(s) => s.0,
+            None => Arc::from(noosync_screen::platform()),
+        };
         let inner = Arc::new(Inner {
             paths,
             config: RwLock::new(config),
@@ -140,6 +159,7 @@ impl Agent {
             pairing: pairing::PairingState::default(),
             transfer_state: transfers::TransferState::new(max_active),
             kvm: kvm::KvmState::new(input_platform),
+            remote: remote::RemoteState::new(screen_platform),
             progress: progress::ProgressRegistry::default(),
             discovery: Mutex::default(),
             started: Instant::now(),
@@ -190,6 +210,11 @@ impl Agent {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
+    }
+
+    /// Serve a dedicated local session (also used by in-process tests).
+    pub async fn attach(&self, request: noosync_ipc::AttachRequest, io: noosync_ipc::LocalIo) {
+        remote::attach(self.inner.clone(), request, io).await;
     }
 
     /// Serve the local API until shutdown is requested.
@@ -251,10 +276,10 @@ impl Agent {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let sock = self.inner.paths.ipc_socket();
-        if let (Some(ino), Ok(meta)) = (ours, std::fs::metadata(&sock)) {
-            if meta.ino() == ino {
-                let _ = std::fs::remove_file(sock);
-            }
+        if let (Some(ino), Ok(meta)) = (ours, std::fs::metadata(&sock))
+            && meta.ino() == ino
+        {
+            let _ = std::fs::remove_file(sock);
         }
     }
 

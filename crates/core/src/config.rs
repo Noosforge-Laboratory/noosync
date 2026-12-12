@@ -22,6 +22,46 @@ pub struct Config {
     pub download_dir: Option<PathBuf>,
     pub transfer: TransferConfig,
     pub kvm: KvmConfig,
+    pub remote: RemoteConfig,
+}
+
+/// Remote desktop settings of *this* device. Who may view or control it is
+/// a per-device permission (`SCREEN`, `REMOTE`), not configured here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteConfig {
+    /// Ask the local user before every incoming session, even from a device
+    /// that holds the permission.
+    pub ask: bool,
+    /// Seconds an unanswered request waits before it is declined.
+    pub ask_timeout_secs: u64,
+    /// Upper bounds for sessions hosted here (a viewer may ask for less).
+    pub max_fps: u32,
+    pub bitrate_kbps: u32,
+    /// Seconds between forced key frames.
+    pub keyframe_secs: u32,
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            ask: true,
+            ask_timeout_secs: 60,
+            max_fps: 30,
+            bitrate_kbps: 8000,
+            keyframe_secs: 10,
+        }
+    }
+}
+
+impl RemoteConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.ask_timeout_secs = self.ask_timeout_secs.clamp(5, 600);
+        self.max_fps = self.max_fps.clamp(1, 120);
+        self.bitrate_kbps = self.bitrate_kbps.clamp(100, 100_000);
+        self.keyframe_secs = self.keyframe_secs.clamp(1, 120);
+        self
+    }
 }
 
 /// Input sharing (software KVM) settings of *this* device as the
@@ -130,6 +170,7 @@ impl Default for Config {
             download_dir: None,
             transfer: TransferConfig::default(),
             kvm: KvmConfig::default(),
+            remote: RemoteConfig::default(),
         }
     }
 }
@@ -175,6 +216,7 @@ impl Config {
         })?;
         cfg.transfer = cfg.transfer.sanitized();
         cfg.kvm = cfg.kvm.sanitized();
+        cfg.remote = cfg.remote.sanitized();
         if cfg.device_name.trim().is_empty() {
             cfg.device_name = crate::util::hostname();
         }

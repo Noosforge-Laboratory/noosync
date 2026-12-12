@@ -16,7 +16,7 @@ mod token;
 
 pub use api::*;
 pub use client::Client;
-pub use server::{Handler, Listener, serve_connection};
+pub use server::{Handler, Listener, LocalIo, serve_connection};
 pub use token::{Token, load_or_create_token, read_token};
 
 #[derive(Debug, thiserror::Error)]

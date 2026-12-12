@@ -26,6 +26,10 @@ impl noosync_ipc::Handler for IpcHandler {
     fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.0.events.subscribe()
     }
+
+    async fn attach(&self, request: noosync_ipc::AttachRequest, io: noosync_ipc::LocalIo) {
+        crate::remote::attach(self.0.clone(), request, io).await;
+    }
 }
 
 fn parse_id(s: &str) -> Result<DeviceId, AgentError> {
@@ -63,6 +67,7 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
                 return Err(AgentError::NotPaired(id.short()));
             }
             inner.kvm.drop_controller(id);
+            inner.remote.disconnect(id);
             // Drop any live connection so revocation takes effect immediately.
             if let Some(c) = inner
                 .connections
@@ -107,10 +112,53 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             if !caps.contains(Capability::Input) {
                 inner.kvm.drop_controller(id);
             }
+            inner.remote.permissions_changed(
+                id,
+                caps.contains(Capability::Screen),
+                caps.contains(Capability::Remote),
+            );
             inner.emit(Event::DevicesChanged);
             ResponseData::Done
         }
         Request::KvmStatus => ResponseData::Kvm(inner.kvm_info()),
+        Request::RemoteStatus => ResponseData::Remote(inner.remote_info()),
+        Request::RemoteDecision { request_id, accept } => {
+            if !inner.remote.decide(&request_id, accept) {
+                return Err(AgentError::Invalid("no such pending request".into()));
+            }
+            ResponseData::Done
+        }
+        Request::RemoteDisconnect { device_id } => {
+            let id = parse_id(&device_id)?;
+            if !inner.remote.disconnect(id) {
+                return Err(AgentError::Invalid(
+                    "no remote session with that device".into(),
+                ));
+            }
+            ResponseData::Done
+        }
+        Request::RemoteConfigure {
+            ask,
+            max_fps,
+            bitrate_kbps,
+        } => {
+            {
+                let mut cfg = inner.config.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(a) = ask {
+                    cfg.remote.ask = a;
+                }
+                if let Some(f) = max_fps {
+                    cfg.remote.max_fps = f;
+                }
+                if let Some(b) = bitrate_kbps {
+                    cfg.remote.bitrate_kbps = b;
+                }
+                cfg.remote = cfg.remote.clone().sanitized();
+                cfg.save(&inner.paths.config_file())?;
+            }
+            inner.remote_changed();
+            ResponseData::Remote(inner.remote_info())
+        }
         Request::KvmConfigure {
             enabled,
             place,

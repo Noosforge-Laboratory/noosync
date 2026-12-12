@@ -28,13 +28,13 @@ impl ReceivePolicy {
                     e.path, e.size, self.max_file_size
                 )));
             }
-            if let Some(ext) = extension(&e.path) {
-                if self.blocked_extensions.contains(&ext) {
-                    return Err(TransferError::Policy(format!(
-                        "{}: .{ext} files are not accepted",
-                        e.path
-                    )));
-                }
+            if let Some(ext) = extension(&e.path)
+                && self.blocked_extensions.contains(&ext)
+            {
+                return Err(TransferError::Policy(format!(
+                    "{}: .{ext} files are not accepted",
+                    e.path
+                )));
             }
         }
         if self.max_transfer_size > 0 && total > self.max_transfer_size {
