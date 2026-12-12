@@ -9,7 +9,7 @@ use std::time::Duration;
 use noosync_agent::{Agent, AgentOptions};
 use noosync_core::{Config, Paths};
 use noosync_identity::Identity;
-use noosync_ipc::{Event, PeerTarget, Request, ResponseData, TransferInfo};
+use noosync_ipc::{Event, PeerTarget, Request, ResponseData, SettingsUpdate, TransferInfo};
 use noosync_network::{Endpoint, TransportOptions};
 use noosync_protocol::pb::{self, envelope::Body};
 use noosync_protocol::{read_envelope, write_envelope};
@@ -23,11 +23,15 @@ struct Node {
 }
 
 async fn start(home: &Path, rate: u64) -> Node {
+    start_with(home, |c| c.transfer.max_bytes_per_sec = rate).await
+}
+
+async fn start_with(home: &Path, tweak: impl FnOnce(&mut Config)) -> Node {
     let paths = Paths::under(home.to_path_buf());
     paths.ensure().unwrap();
     let mut cfg = Config::load_or_create(&paths).unwrap();
-    cfg.transfer.max_bytes_per_sec = rate;
     cfg.transfer.max_retries = 3;
+    tweak(&mut cfg);
     cfg.save(&paths.config_file()).unwrap();
     let mut opts = AgentOptions::new(paths);
     opts.port = Some(0);
@@ -565,4 +569,182 @@ async fn initiator_rejection_withdraws_remote_prompt_and_retry_gets_new_code() {
     .await;
     next_event(&mut eb, |e| matches!(e, Event::PairFinished { .. })).await;
     assert!(pair(&a, &b, true).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receive_policy_refuses_before_prompting() {
+    let (da, db, src) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let a = start(da.path(), 0).await;
+    let b = start(db.path(), 0).await;
+    assert!(pair(&a, &b, true).await);
+    b.req(Request::UpdateSettings {
+        settings: SettingsUpdate {
+            max_file_size: Some(1024),
+            blocked_extensions: Some(vec![".EXE".into()]),
+            ..Default::default()
+        },
+    })
+    .await;
+    let ResponseData::Status(st) = b.req(Request::Status).await else {
+        panic!()
+    };
+    assert_eq!(st.blocked_extensions, vec!["exe".to_string()], "normalised");
+
+    std::fs::write(src.path().join("setup.exe"), b"MZ").unwrap();
+    std::fs::write(src.path().join("big.dat"), vec![0u8; 2048]).unwrap();
+    std::fs::write(src.path().join("ok.txt"), b"fine").unwrap();
+    for (name, expect) in [("setup.exe", ".exe"), ("big.dat", "limit")] {
+        let ResponseData::TransferStarted { transfer_id } = a
+            .req(Request::Send {
+                device_id: b.id(),
+                paths: vec![src.path().join(name)],
+            })
+            .await
+        else {
+            panic!()
+        };
+        let t = a
+            .wait_transfer(&transfer_id, TransferInfo::is_finished)
+            .await;
+        assert_eq!(t.status, "failed", "{name}: {t:?}");
+        let err = t.error.unwrap_or_default();
+        assert!(
+            err.contains("policy") && err.contains(expect),
+            "{name}: {err}"
+        );
+        assert!(!b.downloads().join(name).exists());
+    }
+    // Nothing was ever shown to the receiving user.
+    let ResponseData::Prompts { transfers, .. } = b.req(Request::ListPrompts).await else {
+        panic!()
+    };
+    assert!(transfers.is_empty());
+
+    // Allowed files still go through (after consent).
+    b.req(Request::SetAutoAccept {
+        device_id: a.id(),
+        enabled: true,
+    })
+    .await;
+    let ResponseData::TransferStarted { transfer_id } = a
+        .req(Request::Send {
+            device_id: b.id(),
+            paths: vec![src.path().join("ok.txt")],
+        })
+        .await
+    else {
+        panic!()
+    };
+    let t = a
+        .wait_transfer(&transfer_id, TransferInfo::is_finished)
+        .await;
+    assert_eq!(t.status, "completed", "{t:?}");
+    assert_eq!(
+        std::fs::read(b.downloads().join("ok.txt")).unwrap(),
+        b"fine"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_stops_a_running_transfer() {
+    let (da, db, src) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    // 1 MiB/s for an 8 MiB file: still running when trust is revoked.
+    let a = start(da.path(), 1024 * 1024).await;
+    let b = start(db.path(), 0).await;
+    assert!(pair(&a, &b, true).await);
+    b.req(Request::SetAutoAccept {
+        device_id: a.id(),
+        enabled: true,
+    })
+    .await;
+    let (file, _) = big_file(src.path(), 8 * 1024 * 1024);
+    let ResponseData::TransferStarted { transfer_id } = a
+        .req(Request::Send {
+            device_id: b.id(),
+            paths: vec![file],
+        })
+        .await
+    else {
+        panic!()
+    };
+    b.wait_transfer(&transfer_id, |t| t.done_bytes > 0).await;
+    b.req(Request::Revoke { device_id: a.id() }).await;
+
+    let t = a
+        .wait_transfer(&transfer_id, TransferInfo::is_finished)
+        .await;
+    assert_ne!(t.status, "completed", "{t:?}");
+    let r = b.transfer(&transfer_id).await.unwrap();
+    assert_ne!(r.status, "completed", "{r:?}");
+    assert!(r.done_bytes < 8 * 1024 * 1024, "{r:?}");
+    assert!(!b.downloads().join("big.bin").exists(), "never finalised");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outgoing_transfers_queue_beyond_the_limit() {
+    let (da, db, src) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let a = start_with(da.path(), |c| {
+        c.transfer.max_active_transfers = 1;
+        c.transfer.max_bytes_per_sec = 2 * 1024 * 1024;
+    })
+    .await;
+    let b = start(db.path(), 0).await;
+    assert!(pair(&a, &b, true).await);
+    b.req(Request::SetAutoAccept {
+        device_id: a.id(),
+        enabled: true,
+    })
+    .await;
+    let mut ids = Vec::new();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(src.path().join(name), vec![7u8; 3 * 1024 * 1024]).unwrap();
+        let ResponseData::TransferStarted { transfer_id } = a
+            .req(Request::Send {
+                device_id: b.id(),
+                paths: vec![src.path().join(name)],
+            })
+            .await
+        else {
+            panic!()
+        };
+        ids.push(transfer_id);
+    }
+    // Exactly one runs; the other waits in the queue.
+    let mut saw_queued = false;
+    for _ in 0..100 {
+        let s0 = a.transfer(&ids[0]).await.unwrap().status;
+        let s1 = a.transfer(&ids[1]).await.unwrap().status;
+        assert!(
+            !(s0 == "active" && s1 == "active"),
+            "both active with a limit of 1"
+        );
+        if s0 == "queued" || s1 == "queued" {
+            saw_queued = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(saw_queued, "second transfer was never queued");
+    for id in &ids {
+        let t = a.wait_transfer(id, TransferInfo::is_finished).await;
+        assert_eq!(t.status, "completed", "{t:?}");
+    }
+    for name in ["one.bin", "two.bin"] {
+        assert_eq!(
+            std::fs::metadata(b.downloads().join(name)).unwrap().len(),
+            3 * 1024 * 1024
+        );
+    }
 }

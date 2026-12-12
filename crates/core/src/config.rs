@@ -32,10 +32,20 @@ pub struct TransferConfig {
     pub max_bytes_per_sec: u64,
     /// Files sent concurrently within one transfer.
     pub parallel_files: usize,
+    /// Outgoing transfers that run at the same time; the rest wait as
+    /// `queued`. Read at agent start.
+    pub max_active_transfers: usize,
     /// Automatic reconnect attempts after a network failure.
     pub max_retries: u32,
     /// Seconds to wait for the receiving user to accept an offer.
     pub consent_timeout_secs: u64,
+    /// Incoming: largest single file accepted, in bytes; `0` = no limit.
+    pub max_file_size: u64,
+    /// Incoming: largest whole transfer accepted, in bytes; `0` = no limit.
+    pub max_transfer_size: u64,
+    /// Incoming: file extensions that are refused (case-insensitive,
+    /// without the dot), e.g. `["exe", "bat"]`. Empty = allow all.
+    pub blocked_extensions: Vec<String>,
 }
 
 impl Default for TransferConfig {
@@ -44,8 +54,12 @@ impl Default for TransferConfig {
             chunk_size: 256 * 1024,
             max_bytes_per_sec: 0,
             parallel_files: 4,
+            max_active_transfers: 3,
             max_retries: 8,
             consent_timeout_secs: 300,
+            max_file_size: 0,
+            max_transfer_size: 0,
+            blocked_extensions: Vec::new(),
         }
     }
 }
@@ -67,8 +81,17 @@ impl TransferConfig {
     pub fn sanitized(mut self) -> Self {
         self.chunk_size = self.chunk_size.clamp(16 * 1024, 8 * 1024 * 1024);
         self.parallel_files = self.parallel_files.clamp(1, 16);
+        self.max_active_transfers = self.max_active_transfers.clamp(1, 16);
         self.max_retries = self.max_retries.min(100);
         self.consent_timeout_secs = self.consent_timeout_secs.clamp(5, 3600);
+        self.blocked_extensions = self
+            .blocked_extensions
+            .iter()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        self.blocked_extensions.sort();
+        self.blocked_extensions.dedup();
         self
     }
 }

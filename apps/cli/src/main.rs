@@ -124,6 +124,19 @@ enum Setting {
     RateLimit {
         kib_per_sec: u64,
     },
+    /// Refuse incoming files larger than this many MiB (0 = no limit).
+    MaxFileSize {
+        mib: u64,
+    },
+    /// Refuse incoming transfers larger than this many MiB (0 = no limit).
+    MaxTransferSize {
+        mib: u64,
+    },
+    /// Refuse incoming files with these extensions, e.g. `exe bat`
+    /// (no arguments clears the list).
+    BlockedExtensions {
+        extensions: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -165,6 +178,15 @@ async fn run(cli: Cli) -> Result<()> {
             println!("Uptime   {} s", s.uptime_secs);
             if s.max_bytes_per_sec > 0 {
                 println!("Rate limit {}/s", format_bytes(s.max_bytes_per_sec));
+            }
+            if s.max_file_size > 0 {
+                println!("Max file {}", format_bytes(s.max_file_size));
+            }
+            if s.max_transfer_size > 0 {
+                println!("Max transfer {}", format_bytes(s.max_transfer_size));
+            }
+            if !s.blocked_extensions.is_empty() {
+                println!("Blocked  .{}", s.blocked_extensions.join(", ."));
             }
         }
         Cmd::Devices => {
@@ -415,7 +437,14 @@ async fn run(cli: Cli) -> Result<()> {
                 Setting::Name { name } => s.device_name = Some(name),
                 Setting::DownloadDir { path } => s.download_dir = Some(std::path::absolute(path)?),
                 Setting::RateLimit { kib_per_sec } => {
-                    s.max_bytes_per_sec = Some(kib_per_sec * 1024)
+                    s.max_bytes_per_sec = Some(kib_per_sec.saturating_mul(1024))
+                }
+                Setting::MaxFileSize { mib } => s.max_file_size = Some(mib.saturating_mul(1 << 20)),
+                Setting::MaxTransferSize { mib } => {
+                    s.max_transfer_size = Some(mib.saturating_mul(1 << 20))
+                }
+                Setting::BlockedExtensions { extensions } => {
+                    s.blocked_extensions = Some(extensions)
                 }
             }
             client.call(Request::UpdateSettings { settings: s }).await?;

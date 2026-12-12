@@ -83,6 +83,15 @@ pub struct SettingsUpdate {
     pub device_name: Option<String>,
     pub download_dir: Option<PathBuf>,
     pub max_bytes_per_sec: Option<u64>,
+    /// Incoming per-file limit in bytes; `0` removes the limit.
+    #[serde(default)]
+    pub max_file_size: Option<u64>,
+    /// Incoming per-transfer limit in bytes; `0` removes the limit.
+    #[serde(default)]
+    pub max_transfer_size: Option<u64>,
+    /// Replaces the list of refused file extensions.
+    #[serde(default)]
+    pub blocked_extensions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,6 +134,12 @@ pub struct StatusInfo {
     pub uptime_secs: u64,
     pub active_connections: usize,
     pub max_bytes_per_sec: u64,
+    #[serde(default)]
+    pub max_file_size: u64,
+    #[serde(default)]
+    pub max_transfer_size: u64,
+    #[serde(default)]
+    pub blocked_extensions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -52,7 +52,7 @@ pub fn transfer_status_color(status: &str) -> Color32 {
     match status {
         "completed" => theme::OK,
         "active" => theme::ACCENT,
-        "retrying" | "paused" | "awaiting_consent" => theme::WARN,
+        "retrying" | "paused" | "awaiting_consent" | "queued" => theme::WARN,
         "failed" | "cancelled" | "declined" => theme::ERR,
         _ => Color32::GRAY,
     }
@@ -61,6 +61,7 @@ pub fn transfer_status_color(status: &str) -> Color32 {
 pub fn human_status(status: &str) -> &'static str {
     match status {
         "awaiting_consent" => "Waiting for approval",
+        "queued" => "Queued",
         "active" => "Transferring",
         "retrying" => "Reconnecting",
         "paused" => "Paused",

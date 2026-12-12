@@ -153,6 +153,33 @@ pub fn devices(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut U
 
 fn device_card(ui: &mut egui::Ui, d: &DeviceEntry, backend: &Backend, ui_state: &mut UiState) {
     let selected = ui_state.selected_device.as_deref() == Some(d.device_id.as_str());
+    let scope = ui.scope(|ui| device_card_body(ui, d, backend, ui_state, selected));
+    if d.trusted {
+        let rect = scope.response.rect;
+        ui_state
+            .drop_targets
+            .push((rect, d.device_id.clone(), d.name.clone()));
+        let (files_hovering, pointer) =
+            ui.input(|i| (!i.raw.hovered_files.is_empty(), i.pointer.latest_pos()));
+        if files_hovering && pointer.is_some_and(|p| rect.contains(p)) {
+            ui.painter().rect_stroke(
+                rect,
+                8.0,
+                egui::Stroke::new(2.0, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    ui.add_space(4.0);
+}
+
+fn device_card_body(
+    ui: &mut egui::Ui,
+    d: &DeviceEntry,
+    backend: &Backend,
+    ui_state: &mut UiState,
+    selected: bool,
+) {
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -234,7 +261,6 @@ fn device_card(ui: &mut egui::Ui, d: &DeviceEntry, backend: &Backend, ui_state: 
             );
         }
     });
-    ui.add_space(4.0);
 }
 
 pub fn transfers(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut UiState) {
@@ -460,6 +486,8 @@ pub fn settings(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
     if ui_state.name_edit.is_none() {
         ui_state.name_edit = Some(st.device_name.clone());
         ui_state.rate_edit = (st.max_bytes_per_sec / 1024).to_string();
+        ui_state.max_file_edit = (st.max_file_size >> 20).to_string();
+        ui_state.blocked_edit = st.blocked_extensions.join(" ");
     }
     card(ui, |ui| {
         egui::Grid::new("settings")
@@ -501,6 +529,44 @@ pub fn settings(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
                                 ui_state.rate_edit = (st.max_bytes_per_sec / 1024).to_string()
                             }
                         }
+                    }
+                });
+                ui.end_row();
+                ui.label("Largest incoming file");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ui_state.max_file_edit).desired_width(80.0),
+                    );
+                    ui.label("MiB (0 = no limit)");
+                    if ui.button("Apply").clicked() {
+                        match ui_state.max_file_edit.trim().parse::<u64>() {
+                            Ok(m) => backend.send(Command::Settings(SettingsUpdate {
+                                max_file_size: Some(m.saturating_mul(1 << 20)),
+                                ..Default::default()
+                            })),
+                            Err(_) => ui_state.max_file_edit = (st.max_file_size >> 20).to_string(),
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Refused file types");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ui_state.blocked_edit)
+                            .hint_text("exe bat msi")
+                            .desired_width(200.0),
+                    );
+                    if ui.button("Apply").clicked() {
+                        let list = ui_state
+                            .blocked_edit
+                            .split([' ', ',', ';'])
+                            .filter(|e| !e.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        backend.send(Command::Settings(SettingsUpdate {
+                            blocked_extensions: Some(list),
+                            ..Default::default()
+                        }));
                     }
                 });
                 ui.end_row();

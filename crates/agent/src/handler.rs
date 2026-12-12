@@ -193,6 +193,9 @@ fn status(inner: &Inner) -> StatusInfo {
             .unwrap_or_else(|e| e.into_inner())
             .len(),
         max_bytes_per_sec: cfg.transfer.max_bytes_per_sec,
+        max_file_size: cfg.transfer.max_file_size,
+        max_transfer_size: cfg.transfer.max_transfer_size,
+        blocked_extensions: cfg.transfer.blocked_extensions.clone(),
     }
 }
 
@@ -321,6 +324,16 @@ fn update_settings(inner: &Arc<Inner>, s: SettingsUpdate) -> Result<(), AgentErr
         if let Some(r) = s.max_bytes_per_sec {
             cfg.transfer.max_bytes_per_sec = r;
         }
+        if let Some(v) = s.max_file_size {
+            cfg.transfer.max_file_size = v;
+        }
+        if let Some(v) = s.max_transfer_size {
+            cfg.transfer.max_transfer_size = v;
+        }
+        if let Some(v) = s.blocked_extensions {
+            cfg.transfer.blocked_extensions = v;
+        }
+        cfg.transfer = std::mem::take(&mut cfg.transfer).sanitized();
         cfg.save(&inner.paths.config_file())?;
     }
     if renamed && inner.cfg().discovery_enabled {

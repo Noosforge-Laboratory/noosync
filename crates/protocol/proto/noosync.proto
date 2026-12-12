@@ -132,6 +132,8 @@ enum ErrorCode {
   ERROR_CODE_TIMEOUT = 10;
   ERROR_CODE_BUSY = 11;
   ERROR_CODE_INTERNAL = 12;
+  // Rejected by the receiver's local policy (size or file-type limits).
+  ERROR_CODE_POLICY = 13;
 }
 
 message Error {

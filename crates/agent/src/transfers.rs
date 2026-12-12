@@ -13,8 +13,8 @@ use noosync_protocol::pb::{self, envelope::Body};
 use noosync_protocol::{read_envelope, write_envelope};
 use noosync_transfer::receiver::validate_transfer_id;
 use noosync_transfer::{
-    Direction, EntryKind, LocalEntry, LocalManifest, RateLimiter, ReceivePlan, SendOptions,
-    TransferError, TransferStatus, build_manifest, send_file,
+    Direction, EntryKind, LocalEntry, LocalManifest, RateLimiter, ReceivePlan, ReceivePolicy,
+    SendOptions, TransferError, TransferStatus, build_manifest, send_file,
 };
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
@@ -51,8 +51,9 @@ struct PendingPrompt {
     decide: oneshot::Sender<bool>,
 }
 
-#[derive(Default)]
 pub struct TransferState {
+    /// One permit per outgoing transfer allowed to connect at a time.
+    queue: Arc<Semaphore>,
     outgoing: Mutex<HashMap<String, Outgoing>>,
     incoming: Mutex<HashMap<String, Arc<Incoming>>>,
     prompts: Mutex<HashMap<String, PendingPrompt>>,
@@ -63,6 +64,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl TransferState {
+    pub fn new(max_active: usize) -> Self {
+        Self {
+            queue: Arc::new(Semaphore::new(max_active.max(1))),
+            outgoing: Mutex::default(),
+            incoming: Mutex::default(),
+            prompts: Mutex::default(),
+        }
+    }
+
     pub fn prompts(&self) -> Vec<TransferPrompt> {
         lock(&self.prompts)
             .values()
@@ -128,7 +138,7 @@ pub async fn start_send(
         Direction::Outgoing,
         &peer.to_string(),
         &dev.name,
-        TransferStatus::Active,
+        TransferStatus::Queued,
         &location,
         &manifest,
     )?;
@@ -315,7 +325,25 @@ async fn outgoing_loop(
         if *stop.borrow() != Stop::Running {
             return Err(AgentError::Cancelled);
         }
+        // Wait for a queue slot. It is held for this attempt only, so a
+        // transfer backing off after a network error does not block others.
+        let permit = match inner.transfer_state.queue.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                inner
+                    .transfers
+                    .set_status(id, TransferStatus::Queued, None)?;
+                inner.transfer_changed(id);
+                tokio::select! {
+                    p = inner.transfer_state.queue.clone().acquire_owned() => {
+                        p.map_err(|_| AgentError::Cancelled)?
+                    }
+                    _ = stop.changed() => return Err(AgentError::Cancelled),
+                }
+            }
+        };
         let result = outgoing_session(inner, id, peer, &manifest, &tracker, &mut stop).await;
+        drop(permit);
         match result {
             Ok(()) => return Ok(()),
             Err(e) if e.is_retryable() && attempt < max_retries => {
@@ -642,7 +670,14 @@ pub async fn handle_offer(
         }
         None => {
             let dest = cfg.download_dir(&inner.paths);
-            let plan = match ReceivePlan::new(&dest, &id, &offer.entries) {
+            let policy = ReceivePolicy {
+                max_file_size: cfg.transfer.max_file_size,
+                max_transfer_size: cfg.transfer.max_transfer_size,
+                blocked_extensions: cfg.transfer.blocked_extensions.clone(),
+            };
+            let plan = match ReceivePlan::new(&dest, &id, &offer.entries)
+                .and_then(|p| policy.check(&p.entries).map(|()| p))
+            {
                 Ok(p) => p,
                 Err(e) => {
                     inner

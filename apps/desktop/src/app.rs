@@ -35,6 +35,10 @@ pub struct UiState {
     pub selected_device: Option<String>,
     pub name_edit: Option<String>,
     pub rate_edit: String,
+    pub max_file_edit: String,
+    pub blocked_edit: String,
+    /// Paired-device cards drawn this frame: (area, device id, name).
+    pub drop_targets: Vec<(egui::Rect, String, String)>,
     pub audit_loaded: bool,
 }
 
@@ -88,6 +92,7 @@ impl NoosyncApp {
 impl eframe::App for NoosyncApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.ui_state.drop_targets.clear();
         let state = self.backend.state.clone();
         let s = lock(&state);
 
@@ -265,16 +270,29 @@ impl eframe::App for NoosyncApp {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        let target = self
-            .ui_state
-            .selected_device
-            .as_ref()
-            .and_then(|id| s.devices.iter().find(|d| &d.device_id == id && d.trusted))
-            .map(|d| (d.device_id.clone(), d.name.clone()));
+        // A drop onto a paired device's card goes to that device; anywhere
+        // else it goes to the selected device. (While dragging, some
+        // platforms do not report the pointer position; then the selected
+        // device is used.)
+        let pointer = ctx.input(|i| i.pointer.latest_pos());
+        let card_target = pointer.and_then(|p| {
+            self.ui_state
+                .drop_targets
+                .iter()
+                .find(|(r, ..)| r.contains(p))
+                .map(|(_, id, name)| (id.clone(), name.clone()))
+        });
+        let target = card_target.or_else(|| {
+            self.ui_state
+                .selected_device
+                .as_ref()
+                .and_then(|id| s.devices.iter().find(|d| &d.device_id == id && d.trusted))
+                .map(|d| (d.device_id.clone(), d.name.clone()))
+        });
         if hovering {
             let msg = match &target {
                 Some((_, name)) => format!("Drop to send to {name}"),
-                None => "Select a paired device first (Devices or File transfer page)".to_string(),
+                None => "Drop onto a paired device's card, or select a device first".to_string(),
             };
             egui::Area::new(egui::Id::unique("drop-hint"))
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)

@@ -19,6 +19,8 @@ pub enum Direction {
 pub enum TransferStatus {
     /// Waiting for the receiving user to accept.
     AwaitingConsent,
+    /// Waiting for a free slot (`max_active_transfers`).
+    Queued,
     Active,
     /// Connection lost; retrying automatically.
     Retrying,
@@ -41,6 +43,7 @@ impl TransferStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AwaitingConsent => "awaiting_consent",
+            Self::Queued => "queued",
             Self::Active => "active",
             Self::Retrying => "retrying",
             Self::Paused => "paused",
@@ -54,6 +57,7 @@ impl TransferStatus {
     pub fn parse(s: &str) -> Self {
         match s {
             "awaiting_consent" => Self::AwaitingConsent,
+            "queued" => Self::Queued,
             "active" => Self::Active,
             "retrying" => Self::Retrying,
             "paused" => Self::Paused,
@@ -238,7 +242,7 @@ impl TransferStore {
         let conn = self.db.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLUMNS} FROM transfers
-             WHERE direction = 'outgoing' AND status IN ('active', 'retrying', 'awaiting_consent')"
+             WHERE direction = 'outgoing' AND status IN ('queued', 'active', 'retrying', 'awaiting_consent')"
         ))?;
         let rows = stmt.query_map([], row)?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)

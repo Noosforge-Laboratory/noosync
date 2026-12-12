@@ -107,6 +107,7 @@ impl Agent {
         let transfers = TransferStore::new(db)?;
         let endpoint = Endpoint::bind(&identity, config.listen_port, &opts.transport)?;
         let (events, _) = broadcast::channel(1024);
+        let max_active = config.transfer.max_active_transfers;
         let inner = Arc::new(Inner {
             paths,
             config: RwLock::new(config),
@@ -118,7 +119,7 @@ impl Agent {
             discovered: Mutex::default(),
             connections: Mutex::default(),
             pairing: pairing::PairingState::default(),
-            transfer_state: transfers::TransferState::default(),
+            transfer_state: transfers::TransferState::new(max_active),
             progress: progress::ProgressRegistry::default(),
             discovery: Mutex::default(),
             started: Instant::now(),

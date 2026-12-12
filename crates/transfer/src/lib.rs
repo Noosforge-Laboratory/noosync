@@ -12,6 +12,7 @@
 
 pub mod manifest;
 pub mod path;
+pub mod policy;
 pub mod rate;
 pub mod receiver;
 pub mod sender;
@@ -20,6 +21,7 @@ pub mod store;
 use noosync_protocol::pb::ErrorCode;
 
 pub use manifest::{EntryKind, LocalEntry, LocalManifest, build_manifest};
+pub use policy::ReceivePolicy;
 pub use rate::RateLimiter;
 pub use receiver::ReceivePlan;
 pub use sender::{SendOptions, send_file};
@@ -56,6 +58,8 @@ pub enum TransferError {
     Db(#[from] rusqlite::Error),
     #[error("transfer cancelled")]
     Cancelled,
+    #[error("refused by receive policy: {0}")]
+    Policy(String),
 }
 
 impl TransferError {
@@ -78,6 +82,7 @@ impl TransferError {
             Self::Rejected { code, .. } => *code,
             Self::Db(_) => ErrorCode::Internal,
             Self::Cancelled => ErrorCode::Declined,
+            Self::Policy(_) => ErrorCode::Policy,
         }
     }
 
