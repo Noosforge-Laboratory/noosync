@@ -12,6 +12,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   -v "$ROOT/.noosync-dev/cargo-home:/cargo" \
   -v "$HOME/.cargo/registry:/cargo/registry" \
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/src/target-windows \
+  -e CXXSTDLIB_x86_64_pc_windows_gnu= \
   -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}" \
   "$IMG" sh -c "${WINDOWS_CMD:-cargo build --release --locked --target x86_64-pc-windows-gnu -p noosync-agent -p noosync-cli -p noosync-desktop}"
 [ -n "${WINDOWS_CMD:-}" ] && exit 0

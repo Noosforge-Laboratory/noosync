@@ -90,7 +90,29 @@ network, plus one agent on the host:
 | Partial-file directory after completion | removed |
 | Nested folder from the host (202 files, empty dir, 0-byte file) | all hashes identical, empty dir preserved |
 
+## Real two-machine test: Ubuntu laptop ↔ Windows 11 PC (13 Dec 2026)
+Laptop: Ubuntu, GNOME Wayland, Wi-Fi (`iw` reported rx 585 / tx 390 Mbit/s, −60 dBm).
+PC: Windows 11 build 26300, i5-1135G7, on battery. Both on the same Wi-Fi LAN.
+Commands were driven over SSH; the Windows agent ran in the logged-on session.
+
+| Test | Result |
+|---|---|
+| Pairing over LAN (`noosync pair 192.168.1.226:47820`) | both sides showed code 308 014; confirmed on both; `ping` 3.9 ms |
+| 1 GiB file, Ubuntu → Windows (Cubic, before the change below) | 138.5 s (≈7.4 MiB/s); SHA-256 identical |
+| 256 MiB, Windows → Ubuntu (Cubic) | 46.7 s (≈5.5 MiB/s); SHA-256 identical |
+| Baseline: `scp` of 256 MiB over Tailscale (direct LAN path) | 25.3 s (≈10.1 MiB/s) |
+| 256 MiB Ubuntu → Windows, congestion control alternated, 3 runs each | Cubic 35.5 / 33.7 / 34.8 s; **BBR 22.7 / 21.8 / 21.8 s** (≈11.7 MiB/s) |
+| Remote view Windows → Ubuntu, `noosync view` 15 s, 30 fps cap | 1920×1080, 29.5 fps received, decode p50 2.71 / p95 3.49 ms, host encode 7–9 ms, capture→decoded→ack p50 31.7 / p95 35.6 ms, 0.10 Mbit/s (mostly static desktop) |
+| Same, 60 fps / 20 Mbit/s cap, 25 s | 30.0 fps received (GDI capture is the limit), capture→decoded→ack p50 11.7 / p95 12.3 ms; Windows agent 51.7 % of one core (6.5 % of the machine), working set 63 MiB |
+| KVM: Windows controls Ubuntu (laptop placed left of the PC); mouse driven by a script in the Windows session | Windows switched to `controlling`, Ubuntu had an active input session and a Mutter RemoteDesktop session (restore token reused, no dialog); pushing back across returned control (`armed`). Input RTT p50 3.0 / p95 5.3 ms (22 samples). Whether the laptop pointer moved on screen was **not observed** (nobody at the laptop). |
+
+Notes:
+* BBR is now the default congestion controller (`NOOSYNC_CONGESTION=cubic|newreno` overrides).
+* The fps of the view test is limited by the 30 fps GDI capture; the low bitrate reflects a mostly static desktop, not a typical workload.
+* Windows: the agent binds IPv4 only, because a dual-stack socket failed every send to an IPv4-mapped peer (`WSAEADDRNOTAVAIL`), which made Windows unreachable.
+
 ## Not yet measured
-* Physical LAN (Wi-Fi/Ethernet) throughput and baseline; Windows 11 on either end.
-* Sleep/wake and link-down fault injection.
-* Input latency (no input feature yet).
+* Ethernet throughput; resume across a real link drop between the two machines.
+* Sleep/wake fault injection.
+* KVM keyboard and clipboard between the two machines; input latency at the injector.
+* Comparison with RustDesk on the same machines.

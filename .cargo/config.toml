@@ -1,0 +1,10 @@
+# Windows (MinGW) builds: link the C/C++ runtime statically so the .exe files
+# run on a stock Windows install (OpenH264 is C++; without this the binaries
+# need libstdc++-6.dll next to them). scripts/build-windows.sh also sets
+# CXXSTDLIB_x86_64_pc_windows_gnu="" so the cc crate does not add a dynamic
+# -lstdc++ of its own.
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-args=-Wl,-Bstatic -lstdc++ -lgcc -lgcc_eh -lmingw32 -lmingwex -Wl,-Bdynamic -lmsvcrt -lkernel32",
+]

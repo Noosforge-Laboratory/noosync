@@ -88,12 +88,27 @@ impl Endpoint {
         opts: &TransportOptions,
     ) -> Result<Self, NetworkError> {
         let server_config = server_config(identity, opts)?;
+        // Windows: a dual-stack socket fails to send to IPv4-mapped peers
+        // when UDP segmentation offload is used (`WSAEADDRNOTAVAIL`, 10049,
+        // observed on Windows 11 build 26300), so no IPv4 peer could ever be
+        // answered. Bind IPv4 there; LAN and Tailscale peers are IPv4.
+        let v4: SocketAddr = (std::net::Ipv4Addr::UNSPECIFIED, port).into();
+        if cfg!(windows) {
+            let inner = quinn::Endpoint::server(server_config, v4)?;
+            let mut ep = Self {
+                inner,
+                local_id: identity.device_id(),
+                connect_timeout: opts.connect_timeout,
+            };
+            ep.inner
+                .set_default_client_config(client_config(identity, opts)?);
+            return Ok(ep);
+        }
         let v6: SocketAddr = (Ipv6Addr::UNSPECIFIED, port).into();
         let inner = match quinn::Endpoint::server(server_config.clone(), v6) {
             Ok(ep) => ep,
             Err(e) => {
                 tracing::debug!("IPv6 bind failed ({e}); falling back to IPv4");
-                let v4: SocketAddr = (std::net::Ipv4Addr::UNSPECIFIED, port).into();
                 quinn::Endpoint::server(server_config, v4)?
             }
         };
@@ -246,6 +261,20 @@ fn transport(opts: &TransportOptions) -> Result<Arc<quinn::TransportConfig>, Net
     t.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
     t.receive_window(VarInt::from_u32(32 * 1024 * 1024));
     t.send_window(32 * 1024 * 1024);
+    // Congestion control: BBR by default; `NOOSYNC_CONGESTION=cubic|newreno`
+    // overrides it. Wi-Fi loses packets for reasons other than congestion and
+    // loss-based Cubic keeps halving its rate there. Measured on a real
+    // Wi-Fi LAN (Ubuntu -> Windows 11, same 256 MiB file, 3 alternating runs
+    // each): Cubic 33.7-35.5 s, BBR 21.8-22.7 s (docs/performance/RESULTS.md).
+    match std::env::var("NOOSYNC_CONGESTION").as_deref() {
+        Ok("cubic") => {}
+        Ok("newreno") => {
+            t.congestion_controller_factory(Arc::new(quinn::congestion::NewRenoConfig::default()));
+        }
+        _ => {
+            t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
+    }
     Ok(Arc::new(t))
 }
 
