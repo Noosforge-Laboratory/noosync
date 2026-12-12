@@ -13,15 +13,17 @@ use crate::{components, screens, theme};
 enum Screen {
     Overview,
     Devices,
+    Workspace,
     Transfers,
     Security,
     Settings,
 }
 
 impl Screen {
-    const ALL: [(Screen, &'static str); 5] = [
+    const ALL: [(Screen, &'static str); 6] = [
         (Screen::Overview, "Overview"),
         (Screen::Devices, "Devices"),
+        (Screen::Workspace, "Workspace"),
         (Screen::Transfers, "File transfer"),
         (Screen::Security, "Security"),
         (Screen::Settings, "Settings"),
@@ -63,6 +65,7 @@ impl NoosyncApp {
         theme::apply(&cc.egui_ctx);
         let screen = match std::env::var("NOOSYNC_DESKTOP_SCREEN").as_deref() {
             Ok("devices") => Screen::Devices,
+            Ok("workspace") => Screen::Workspace,
             Ok("transfers") => Screen::Transfers,
             Ok("security") => Screen::Security,
             Ok("settings") => Screen::Settings,
@@ -96,7 +99,7 @@ impl eframe::App for NoosyncApp {
         let state = self.backend.state.clone();
         let s = lock(&state);
 
-        // Keyboard navigation: Ctrl+1..5 switch screens.
+        // Keyboard navigation: Ctrl+1..6 switch screens.
         ctx.input(|i| {
             for (n, (screen, _)) in Screen::ALL.iter().enumerate() {
                 let key = [
@@ -105,6 +108,7 @@ impl eframe::App for NoosyncApp {
                     egui::Key::Num3,
                     egui::Key::Num4,
                     egui::Key::Num5,
+                    egui::Key::Num6,
                 ][n];
                 if i.modifiers.command && i.key_pressed(key) {
                     self.screen = *screen;
@@ -189,6 +193,9 @@ impl eframe::App for NoosyncApp {
                         }
                         Screen::Devices => {
                             screens::devices(ui, &s, &self.backend, &mut self.ui_state)
+                        }
+                        Screen::Workspace => {
+                            screens::workspace(ui, &s, &self.backend, &mut self.ui_state)
                         }
                         Screen::Transfers => {
                             screens::transfers(ui, &s, &self.backend, &mut self.ui_state)

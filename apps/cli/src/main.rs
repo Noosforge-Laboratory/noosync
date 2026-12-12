@@ -92,6 +92,24 @@ enum Cmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Give a paired device a permission: input, clipboard, transfer.
+    /// Input lets that device control this computer's mouse and keyboard.
+    Allow {
+        device: String,
+        #[arg(required = true, value_parser = ["input", "clipboard", "transfer"])]
+        permissions: Vec<String>,
+    },
+    /// Take permissions away from a paired device.
+    Deny {
+        device: String,
+        #[arg(required = true, value_parser = ["input", "clipboard", "transfer"])]
+        permissions: Vec<String>,
+    },
+    /// Share this computer's mouse and keyboard with neighbouring devices.
+    Kvm {
+        #[command(subcommand)]
+        action: Option<KvmAction>,
+    },
     /// Measure round-trip time to a trusted device.
     Ping {
         device: String,
@@ -393,6 +411,45 @@ async fn run(cli: Cli) -> Result<()> {
                 })
                 .await?;
         }
+        Cmd::Allow {
+            device,
+            permissions,
+        } => set_permissions(&client, &device, &permissions, true).await?,
+        Cmd::Deny {
+            device,
+            permissions,
+        } => set_permissions(&client, &device, &permissions, false).await?,
+        Cmd::Kvm { action } => {
+            let req = match action.unwrap_or(KvmAction::Status) {
+                KvmAction::Status => Request::KvmStatus,
+                KvmAction::On => kvm_req(Some(true), None, None, None),
+                KvmAction::Off => kvm_req(Some(false), None, None, None),
+                KvmAction::Clipboard { state } => kvm_req(None, None, None, Some(state == "on")),
+                KvmAction::Place { device, edge } => {
+                    let d = resolve_device(&client, &device).await?;
+                    kvm_req(
+                        None,
+                        Some(noosync_ipc::KvmPlacement {
+                            device_id: d.device_id,
+                            edge,
+                        }),
+                        None,
+                        None,
+                    )
+                }
+                KvmAction::Unplace { device } => {
+                    let d = resolve_device(&client, &device).await?;
+                    kvm_req(None, None, Some(d.device_id), None)
+                }
+            };
+            let ResponseData::Kvm(k) = client.call(req).await? else {
+                bail!("unexpected reply")
+            };
+            if json {
+                return print_json(&k);
+            }
+            print_kvm(&k);
+        }
         Cmd::Ping { device } => {
             let d = resolve_device(&client, &device).await?;
             let ResponseData::Pong { rtt_ms } = client
@@ -486,6 +543,124 @@ async fn devices(client: &Client) -> Result<Vec<DeviceEntry>> {
 }
 
 /// Match by full ID, unique ID prefix (≥ 4 chars) or unique name.
+#[derive(Debug, Subcommand)]
+enum KvmAction {
+    /// Show input sharing state (default).
+    Status,
+    /// Start watching screen edges.
+    On,
+    /// Stop input sharing.
+    Off,
+    /// Put a paired device beyond an edge of this screen.
+    Place {
+        device: String,
+        #[arg(value_parser = ["left", "right", "top", "bottom"])]
+        edge: String,
+    },
+    /// Remove a device from the layout.
+    Unplace { device: String },
+    /// Turn clipboard sync on or off.
+    Clipboard {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+}
+
+fn print_kvm(k: &noosync_ipc::KvmInfo) {
+    println!("Input sharing  {}", if k.enabled { "on" } else { "off" });
+    println!("State          {}", k.state);
+    println!(
+        "Backend        {}{}",
+        k.backend,
+        if k.supported { "" } else { " (not supported)" }
+    );
+    println!("Clipboard      {}", if k.clipboard { "on" } else { "off" });
+    if let Some(c) = &k.controlling {
+        println!("Controlling    {}", short(c));
+    }
+    for c in &k.controlled_by {
+        println!("Controlled by  {}", short(c));
+    }
+    for n in &k.neighbors {
+        let st = if n.ready {
+            "ready".to_string()
+        } else {
+            n.problem.clone().unwrap_or_else(|| "connecting".into())
+        };
+        println!(
+            "{:<6} {:<8} {:<24} {st}",
+            n.edge,
+            short(&n.device_id),
+            n.name
+        );
+    }
+    if k.neighbors.is_empty() {
+        println!("No neighbours. Add one: noosync kvm place <device> right");
+    }
+    if let (Some(p50), Some(p95)) = (k.rtt_p50_ms, k.rtt_p95_ms) {
+        println!(
+            "Input RTT      p50 {p50:.2} ms, p95 {p95:.2} ms ({} samples)",
+            k.rtt_samples
+        );
+    }
+    if let Some(m) = &k.message {
+        println!("Note           {m}");
+    }
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+async fn set_permissions(
+    client: &Client,
+    device: &str,
+    permissions: &[String],
+    allow: bool,
+) -> Result<()> {
+    let d = resolve_device(client, device).await?;
+    if !d.trusted {
+        bail!("{} is not paired", d.name);
+    }
+    let mut caps = d.capabilities.clone();
+    for p in permissions {
+        caps.retain(|c| !c.eq_ignore_ascii_case(p));
+        if allow {
+            caps.push(p.to_ascii_uppercase());
+        }
+    }
+    client
+        .call(Request::SetCapabilities {
+            device_id: d.device_id.clone(),
+            capabilities: caps.clone(),
+        })
+        .await?;
+    println!(
+        "{}: {}",
+        d.name,
+        if caps.is_empty() {
+            "no permissions".into()
+        } else {
+            caps.join(", ")
+        }
+    );
+    Ok(())
+}
+
+fn kvm_req(
+    enabled: Option<bool>,
+    place: Option<noosync_ipc::KvmPlacement>,
+    unplace: Option<String>,
+    clipboard: Option<bool>,
+) -> Request {
+    Request::KvmConfigure {
+        enabled,
+        place,
+        unplace,
+        clipboard,
+    }
+}
+
 async fn resolve_device(client: &Client, needle: &str) -> Result<DeviceEntry> {
     let all = devices(client).await?;
     let up = needle.replace('-', "").to_ascii_uppercase();

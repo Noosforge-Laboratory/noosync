@@ -1,0 +1,18 @@
+[package]
+name = "noosync-input"
+description = "Platform-neutral input model, layout logic and OS input backends for Noosync KVM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

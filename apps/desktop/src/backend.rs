@@ -7,8 +7,8 @@ use std::time::Duration;
 use eframe::egui;
 use noosync_core::Paths;
 use noosync_ipc::{
-    Client, DeviceEntry, Event, PairPrompt, PeerTarget, Request, ResponseData, SettingsUpdate,
-    StatusInfo, TransferInfo, TransferPrompt,
+    Client, DeviceEntry, Event, KvmInfo, KvmPlacement, PairPrompt, PeerTarget, Request,
+    ResponseData, SettingsUpdate, StatusInfo, TransferInfo, TransferPrompt,
 };
 use tokio::sync::mpsc;
 
@@ -23,6 +23,7 @@ pub struct State {
     pub pair_prompts: Vec<PairPrompt>,
     pub transfer_prompts: Vec<TransferPrompt>,
     pub audit: Vec<noosync_ipc::AuditEntry>,
+    pub kvm: Option<KvmInfo>,
     pub notices: Vec<Notice>,
     pub busy: bool,
 }
@@ -63,6 +64,18 @@ pub enum Command {
         enabled: bool,
     },
     Ping(String),
+    /// Turn one permission of a paired device on or off.
+    SetCapability {
+        device_id: String,
+        capability: String,
+        on: bool,
+    },
+    Kvm {
+        enabled: Option<bool>,
+        place: Option<KvmPlacement>,
+        unplace: Option<String>,
+        clipboard: Option<bool>,
+    },
     Settings(SettingsUpdate),
     PickDownloadDir,
     LoadAudit,
@@ -204,7 +217,11 @@ async fn refresh_all(client: &Client, state: &Mutex<State>) -> Result<(), noosyn
     let devices = client.call(Request::ListDevices).await?;
     let transfers = client.call(Request::ListTransfers { limit: 200 }).await?;
     let prompts = client.call(Request::ListPrompts).await?;
+    let kvm = client.call(Request::KvmStatus).await?;
     let mut s = lock(state);
+    if let ResponseData::Kvm(k) = kvm {
+        s.kvm = Some(k);
+    }
     if let ResponseData::Status(st) = status {
         s.status = Some(st);
     }
@@ -312,6 +329,7 @@ async fn handle_event(
                 s.transfers.insert(0, t);
             }
         }
+        Event::KvmChanged(k) => lock(state).kvm = Some(k),
         Event::Lagged => refresh_all(client, state).await?,
     }
     Ok(())
@@ -408,6 +426,46 @@ async fn run_command(
         Command::Ping(device_id) => {
             if let ResponseData::Pong { rtt_ms } = client.call(Request::Ping { device_id }).await? {
                 notice(state, format!("Round-trip time: {rtt_ms:.2} ms"), false);
+            }
+        }
+        Command::SetCapability {
+            device_id,
+            capability,
+            on,
+        } => {
+            let mut caps = lock(state)
+                .devices
+                .iter()
+                .find(|d| d.device_id == device_id)
+                .map(|d| d.capabilities.clone())
+                .unwrap_or_default();
+            caps.retain(|c| !c.eq_ignore_ascii_case(&capability));
+            if on {
+                caps.push(capability.to_ascii_uppercase());
+            }
+            client
+                .call(Request::SetCapabilities {
+                    device_id,
+                    capabilities: caps,
+                })
+                .await?;
+        }
+        Command::Kvm {
+            enabled,
+            place,
+            unplace,
+            clipboard,
+        } => {
+            if let ResponseData::Kvm(k) = client
+                .call(Request::KvmConfigure {
+                    enabled,
+                    place,
+                    unplace,
+                    clipboard,
+                })
+                .await?
+            {
+                lock(state).kvm = Some(k);
             }
         }
         Command::Settings(settings) => {

@@ -21,6 +21,63 @@ pub struct Config {
     /// Where received files are stored. `None` uses the platform default.
     pub download_dir: Option<PathBuf>,
     pub transfer: TransferConfig,
+    pub kvm: KvmConfig,
+}
+
+/// Input sharing (software KVM) settings of *this* device as the
+/// controlling side. Whether another device may control this one is a
+/// per-device permission (`INPUT`), not configured here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KvmConfig {
+    /// Watch screen edges and hand input to neighbours.
+    pub enabled: bool,
+    /// Which paired device sits beyond which edge of this desktop.
+    pub neighbors: Vec<KvmNeighbor>,
+    /// Sync clipboard text with devices that have the `CLIPBOARD` permission.
+    pub clipboard: bool,
+    /// Largest clipboard text sent or accepted, in bytes.
+    pub clipboard_max_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvmNeighbor {
+    pub device_id: String,
+    /// `left`, `right`, `top` or `bottom`.
+    pub edge: String,
+}
+
+impl Default for KvmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            neighbors: Vec::new(),
+            clipboard: true,
+            clipboard_max_bytes: 1024 * 1024,
+        }
+    }
+}
+
+impl KvmConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.clipboard_max_bytes = self.clipboard_max_bytes.clamp(1024, 16 * 1024 * 1024);
+        for n in &mut self.neighbors {
+            n.edge = n.edge.trim().to_ascii_lowercase();
+        }
+        // One device per edge, one edge per device (last entry wins).
+        let mut seen: Vec<KvmNeighbor> = Vec::new();
+        for n in self.neighbors.into_iter().rev() {
+            if !seen
+                .iter()
+                .any(|s| s.edge == n.edge || s.device_id == n.device_id)
+            {
+                seen.push(n);
+            }
+        }
+        seen.reverse();
+        self.neighbors = seen;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,6 +129,7 @@ impl Default for Config {
             discovery_enabled: true,
             download_dir: None,
             transfer: TransferConfig::default(),
+            kvm: KvmConfig::default(),
         }
     }
 }
@@ -116,6 +174,7 @@ impl Config {
             message: e.to_string(),
         })?;
         cfg.transfer = cfg.transfer.sanitized();
+        cfg.kvm = cfg.kvm.sanitized();
         if cfg.device_name.trim().is_empty() {
             cfg.device_name = crate::util::hostname();
         }

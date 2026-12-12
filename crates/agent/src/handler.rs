@@ -62,6 +62,7 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             if !inner.trust.revoke(id)? {
                 return Err(AgentError::NotPaired(id.short()));
             }
+            inner.kvm.drop_controller(id);
             // Drop any live connection so revocation takes effect immediately.
             if let Some(c) = inner
                 .connections
@@ -98,8 +99,26 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             if !inner.trust.set_capabilities(id, caps)? {
                 return Err(AgentError::NotPaired(id.short()));
             }
+            inner.trust.audit(
+                Some(id),
+                "capabilities",
+                &caps.iter().map(|c| c.name()).collect::<Vec<_>>().join(","),
+            )?;
+            if !caps.contains(Capability::Input) {
+                inner.kvm.drop_controller(id);
+            }
             inner.emit(Event::DevicesChanged);
             ResponseData::Done
+        }
+        Request::KvmStatus => ResponseData::Kvm(inner.kvm_info()),
+        Request::KvmConfigure {
+            enabled,
+            place,
+            unplace,
+            clipboard,
+        } => {
+            configure_kvm(inner, enabled, place, unplace, clipboard)?;
+            ResponseData::Kvm(inner.kvm_info())
         }
         Request::Ping { device_id } => {
             let id = parse_id(&device_id)?;
@@ -299,6 +318,48 @@ async fn ping(inner: &Arc<Inner>, id: DeviceId) -> Result<f64, AgentError> {
         }),
         _ => Err(AgentError::Invalid("bad ping reply".into())),
     }
+}
+
+fn configure_kvm(
+    inner: &Arc<Inner>,
+    enabled: Option<bool>,
+    place: Option<noosync_ipc::KvmPlacement>,
+    unplace: Option<String>,
+    clipboard: Option<bool>,
+) -> Result<(), AgentError> {
+    if let Some(p) = &place {
+        let id = parse_id(&p.device_id)?;
+        if !inner.trust.is_trusted(id)? {
+            return Err(AgentError::NotPaired(id.short()));
+        }
+        p.edge
+            .parse::<noosync_input::Edge>()
+            .map_err(AgentError::Invalid)?;
+    }
+    let unplace = unplace.map(|d| parse_id(&d)).transpose()?;
+    {
+        let mut cfg = inner.config.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = enabled {
+            cfg.kvm.enabled = e;
+        }
+        if let Some(c) = clipboard {
+            cfg.kvm.clipboard = c;
+        }
+        if let Some(id) = unplace {
+            cfg.kvm.neighbors.retain(|n| n.device_id != id.to_string());
+        }
+        if let Some(p) = place {
+            let id = parse_id(&p.device_id)?;
+            cfg.kvm.neighbors.push(noosync_core::KvmNeighbor {
+                device_id: id.to_string(),
+                edge: p.edge,
+            });
+        }
+        cfg.kvm = std::mem::take(&mut cfg.kvm).sanitized();
+        cfg.save(&inner.paths.config_file())?;
+    }
+    crate::kvm::reconfigure(inner);
+    Ok(())
 }
 
 fn update_settings(inner: &Arc<Inner>, s: SettingsUpdate) -> Result<(), AgentError> {

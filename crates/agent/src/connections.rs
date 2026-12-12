@@ -115,7 +115,13 @@ async fn dispatch_stream(
     if let Body::PairRequest(req) = body {
         return crate::pairing::respond(inner, conn, send, recv, req).await;
     }
-    if let Err(denied) = inner.trust.authorize(peer, Capability::Transfer)? {
+    // Each request needs its own permission: input control is never implied
+    // by file transfer.
+    let needed = match &body {
+        Body::InputOpen(_) => Capability::Input,
+        _ => Capability::Transfer,
+    };
+    if let Err(denied) = inner.trust.authorize(peer, needed)? {
         inner
             .trust
             .audit(Some(peer), "denied", &format!("stream request: {denied}"))?;
@@ -134,6 +140,7 @@ async fn dispatch_stream(
         Body::FileHeader(header) => {
             crate::transfers::handle_file(inner, conn, send, recv, header).await
         }
+        Body::InputOpen(open) => crate::kvm::serve_input(inner, peer, send, recv, open).await,
         Body::Ping(p) => {
             write_envelope(
                 &mut send,

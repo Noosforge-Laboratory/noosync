@@ -253,12 +253,282 @@ fn device_card_body(
                 }
             });
         });
-        if d.trusted && !d.capabilities.is_empty() {
+        if d.trusted {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("This device may:").small().weak());
+                permission_toggle(
+                    ui,
+                    d,
+                    backend,
+                    "TRANSFER",
+                    "Send files",
+                    "Offer files to this computer (you still accept each transfer unless auto-accept is on).",
+                );
+                permission_toggle(
+                    ui,
+                    d,
+                    backend,
+                    "INPUT",
+                    "Control mouse & keyboard",
+                    "Let this device move the pointer and type on this computer when its user crosses \
+                     the screen edge. Off by default.",
+                );
+                permission_toggle(
+                    ui,
+                    d,
+                    backend,
+                    "CLIPBOARD",
+                    "Share clipboard",
+                    "Exchange copied text with this device while input sharing is linked.",
+                );
+            });
+        }
+    });
+}
+
+fn permission_toggle(
+    ui: &mut egui::Ui,
+    d: &DeviceEntry,
+    backend: &Backend,
+    cap: &str,
+    label: &str,
+    help: &str,
+) {
+    let mut on = d.capabilities.iter().any(|c| c == cap);
+    if ui.checkbox(&mut on, label).on_hover_text(help).changed() {
+        backend.send(Command::SetCapability {
+            device_id: d.device_id.clone(),
+            capability: cap.to_string(),
+            on,
+        });
+    }
+}
+
+pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, _ui_state: &mut UiState) {
+    section_title(
+        ui,
+        "Workspace",
+        "Use this computer's mouse and keyboard on the devices next to it.",
+    );
+    let Some(k) = &s.kvm else {
+        empty_state(ui, "Loading…", "");
+        return;
+    };
+    let name_of = |id: &str| {
+        s.devices
+            .iter()
+            .find(|d| d.device_id == id)
+            .map_or_else(|| id.chars().take(8).collect(), |d| d.name.clone())
+    };
+    for c in &k.controlled_by {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                status_dot(ui, theme::WARN, "");
+                ui.label(
+                    RichText::new(format!(
+                        "{} is using this computer's mouse and keyboard.",
+                        name_of(c)
+                    ))
+                    .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Stop and block")
+                        .on_hover_text(
+                            "Turn off this device's permission to control this computer.",
+                        )
+                        .clicked()
+                    {
+                        backend.send(Command::SetCapability {
+                            device_id: c.clone(),
+                            capability: "INPUT".into(),
+                            on: false,
+                        });
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+    if !k.supported {
+        card(ui, |ui| {
+            ui.label(RichText::new("Input sharing is not available here yet").strong());
             ui.label(
-                RichText::new(format!("Permissions: {}", d.capabilities.join(", ")))
-                    .small()
-                    .weak(),
+                RichText::new(format!(
+                    "No input backend for this system ({}). Other devices can still be paired and receive files.",
+                    k.backend
+                ))
+                .weak(),
             );
+        });
+        return;
+    }
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            let mut on = k.enabled;
+            if ui
+                .checkbox(&mut on, RichText::new("Share mouse and keyboard").strong())
+                .changed()
+            {
+                backend.send(Command::Kvm {
+                    enabled: Some(on),
+                    place: None,
+                    unplace: None,
+                    clipboard: None,
+                });
+            }
+            let mut clip = k.clipboard;
+            if ui
+                .checkbox(&mut clip, "Sync clipboard text")
+                .on_hover_text(
+                    "Only with devices that have the clipboard permission on both sides.",
+                )
+                .changed()
+            {
+                backend.send(Command::Kvm {
+                    enabled: None,
+                    place: None,
+                    unplace: None,
+                    clipboard: Some(clip),
+                });
+            }
+        });
+        let (color, text) = match k.state.as_str() {
+            "armed" => (
+                theme::OK,
+                "Ready: move the pointer past an edge with a device.".to_string(),
+            ),
+            "controlling" => (
+                theme::ACCENT,
+                format!(
+                    "Controlling {}. Move back across the edge, or press Ctrl+Alt+Shift+Esc.",
+                    k.controlling.as_deref().map(name_of).unwrap_or_default()
+                ),
+            ),
+            "starting" => (theme::WARN, "Starting…".to_string()),
+            "error" => (theme::ERR, "Stopped because of a problem.".to_string()),
+            _ if k.neighbors.is_empty() => (
+                egui::Color32::GRAY,
+                "Off. Place a device next to this screen first.".to_string(),
+            ),
+            _ => (egui::Color32::GRAY, "Off.".to_string()),
+        };
+        status_dot(ui, color, &text);
+        if let Some(m) = &k.message {
+            ui.label(RichText::new(m).color(theme::WARN));
+        }
+        if let (Some(p50), Some(p95)) = (k.rtt_p50_ms, k.rtt_p95_ms) {
+            ui.label(
+                RichText::new(format!(
+                    "Input round trip: p50 {p50:.1} ms · p95 {p95:.1} ms ({} samples)",
+                    k.rtt_samples
+                ))
+                .weak(),
+            );
+        }
+    });
+    ui.add_space(8.0);
+
+    let paired: Vec<&DeviceEntry> = s.devices.iter().filter(|d| d.trusted).collect();
+    card(ui, |ui| {
+        ui.label(RichText::new("Layout").strong());
+        ui.label(RichText::new("Choose which device sits beyond each edge of this screen.").weak());
+        ui.add_space(6.0);
+        let slot = |ui: &mut egui::Ui, edge: &str| {
+            let current = k.neighbors.iter().find(|n| n.edge == edge);
+            let label = current.map_or_else(|| "Nothing".to_string(), |n| n.name.clone());
+            ui.vertical_centered(|ui| {
+                egui::ComboBox::from_id_salt(("edge", edge))
+                    .selected_text(label)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(current.is_none(), "Nothing").clicked() {
+                            if let Some(n) = current {
+                                backend.send(Command::Kvm {
+                                    enabled: None,
+                                    place: None,
+                                    unplace: Some(n.device_id.clone()),
+                                    clipboard: None,
+                                });
+                            }
+                        }
+                        for d in &paired {
+                            let sel = current.is_some_and(|n| n.device_id == d.device_id);
+                            if ui.selectable_label(sel, &d.name).clicked() && !sel {
+                                backend.send(Command::Kvm {
+                                    enabled: None,
+                                    place: Some(noosync_ipc::KvmPlacement {
+                                        device_id: d.device_id.clone(),
+                                        edge: edge.to_string(),
+                                    }),
+                                    unplace: None,
+                                    clipboard: None,
+                                });
+                            }
+                        }
+                    });
+                if let Some(n) = current {
+                    let (c, t) = if n.ready {
+                        (theme::OK, "ready".to_string())
+                    } else {
+                        (
+                            theme::WARN,
+                            n.problem.clone().unwrap_or_else(|| "connecting…".into()),
+                        )
+                    };
+                    ui.label(RichText::new(t).small().color(c));
+                }
+            });
+        };
+        egui::Grid::new("kvm-layout")
+            .num_columns(3)
+            .spacing([12.0, 12.0])
+            .min_col_width(170.0)
+            .show(ui, |ui| {
+                ui.label("");
+                slot(ui, "top");
+                ui.label("");
+                ui.end_row();
+                slot(ui, "left");
+                ui.vertical_centered(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(160.0, 90.0), egui::Sense::hover());
+                    ui.painter().rect(
+                        rect,
+                        6.0,
+                        theme::ACCENT.linear_multiply(0.25),
+                        egui::Stroke::new(1.5, theme::ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "This computer",
+                        egui::FontId::proportional(14.0),
+                        ui.visuals().strong_text_color(),
+                    );
+                });
+                slot(ui, "right");
+                ui.end_row();
+                ui.label("");
+                slot(ui, "bottom");
+                ui.label("");
+                ui.end_row();
+            });
+        if paired.is_empty() {
+            ui.label(RichText::new("Pair a device first (Devices).").weak());
+        }
+    });
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        ui.label(RichText::new("How it works").strong());
+        for line in [
+            "The other device must allow it: on that device, open Devices and tick \"Control mouse & keyboard\" for this computer.",
+            "Your system may ask once for permission to capture or send input.",
+            "Ctrl+Alt+Shift+Esc always brings the pointer back to this computer.",
+            "If the connection drops, every key and button held on the other device is released.",
+        ] {
+            ui.label(RichText::new(format!("• {line}")).weak());
         }
     });
 }

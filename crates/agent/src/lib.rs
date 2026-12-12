@@ -11,6 +11,7 @@
 mod connections;
 mod error;
 mod handler;
+mod kvm;
 mod pairing;
 mod progress;
 mod transfers;
@@ -39,6 +40,18 @@ pub struct AgentOptions {
     pub discovery: Option<bool>,
     pub device_name: Option<String>,
     pub transport: TransportOptions,
+    /// Input backend override (tests use the mock platform).
+    pub input: Option<InputPlatform>,
+}
+
+/// An input platform shared with the agent.
+#[derive(Clone)]
+pub struct InputPlatform(pub Arc<dyn noosync_input::Platform>);
+
+impl std::fmt::Debug for InputPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.name())
+    }
 }
 
 impl AgentOptions {
@@ -49,6 +62,7 @@ impl AgentOptions {
             discovery: None,
             device_name: None,
             transport: TransportOptions::default(),
+            input: None,
         }
     }
 }
@@ -79,6 +93,7 @@ pub(crate) struct Inner {
     pub connections: Mutex<HashMap<DeviceId, PeerConnection>>,
     pub pairing: pairing::PairingState,
     pub transfer_state: transfers::TransferState,
+    pub kvm: kvm::KvmState,
     pub progress: progress::ProgressRegistry,
     pub discovery: Mutex<Option<Discovery>>,
     pub started: Instant,
@@ -120,6 +135,11 @@ impl Agent {
             connections: Mutex::default(),
             pairing: pairing::PairingState::default(),
             transfer_state: transfers::TransferState::new(max_active),
+            kvm: kvm::KvmState::new(
+                opts.input
+                    .clone()
+                    .map_or_else(|| Arc::from(noosync_input::platform()), |p| p.0),
+            ),
             progress: progress::ProgressRegistry::default(),
             discovery: Mutex::default(),
             started: Instant::now(),
@@ -138,6 +158,7 @@ impl Agent {
             agent.inner.start_discovery()?;
         }
         transfers::resume_interrupted(&agent.inner);
+        kvm::reconfigure(&agent.inner);
         Ok(agent)
     }
 

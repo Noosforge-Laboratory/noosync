@@ -73,6 +73,21 @@ pub enum Request {
     UpdateSettings {
         settings: SettingsUpdate,
     },
+    /// Input sharing (KVM) state.
+    KvmStatus,
+    /// Change input sharing settings; `None` fields are left as they are.
+    KvmConfigure {
+        #[serde(default)]
+        enabled: Option<bool>,
+        /// Put a paired device beyond an edge (`left|right|top|bottom`).
+        #[serde(default)]
+        place: Option<KvmPlacement>,
+        /// Remove a device from the layout.
+        #[serde(default)]
+        unplace: Option<String>,
+        #[serde(default)]
+        clipboard: Option<bool>,
+    },
     /// Start receiving [`Event`]s on this connection.
     Subscribe,
     Shutdown,
@@ -119,6 +134,46 @@ pub enum ResponseData {
     Audit {
         events: Vec<AuditEntry>,
     },
+    Kvm(KvmInfo),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvmPlacement {
+    pub device_id: String,
+    pub edge: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KvmNeighborInfo {
+    pub device_id: String,
+    pub name: String,
+    pub edge: String,
+    /// A link to the device is up and it accepted input from this one.
+    pub ready: bool,
+    /// Why the link is not up, if known (offline, permission missing, ...).
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KvmInfo {
+    pub enabled: bool,
+    /// Input backend in use (`linux-portal`, `windows`, `mock`, `unsupported`).
+    pub backend: String,
+    pub supported: bool,
+    /// `off`, `starting`, `armed`, `controlling`, `error`.
+    pub state: String,
+    /// Device currently controlled by this one.
+    pub controlling: Option<String>,
+    /// Devices currently controlling this one.
+    pub controlled_by: Vec<String>,
+    pub neighbors: Vec<KvmNeighborInfo>,
+    pub clipboard: bool,
+    /// Last problem or a waiting OS permission dialog, for the user.
+    pub message: Option<String>,
+    /// Round trip from sending input to the peer having injected it.
+    pub rtt_p50_ms: Option<f64>,
+    pub rtt_p95_ms: Option<f64>,
+    pub rtt_samples: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +290,7 @@ pub enum Event {
     },
     TransferRequested(TransferPrompt),
     TransferUpdated(TransferInfo),
+    KvmChanged(KvmInfo),
     /// The subscriber was too slow and missed events; refresh state.
     Lagged,
 }

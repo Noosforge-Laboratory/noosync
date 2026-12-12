@@ -1,0 +1,137 @@
+//! The boundary between the agent and the OS.
+//!
+//! Each OS facility runs in its own task or thread and is driven through
+//! bounded channels, so the agent never calls OS APIs directly, every handle
+//! is `Send`, and tests can substitute [`mock`](crate::mock) backends.
+
+use tokio::sync::mpsc;
+
+use crate::event::InputEvent;
+use crate::layout::{Desktop, Edge};
+
+#[derive(Debug, thiserror::Error)]
+pub enum InputError {
+    #[error("not supported on this platform: {0}")]
+    Unsupported(String),
+    #[error("permission was not granted by the operating system: {0}")]
+    Denied(String),
+    #[error("input backend failed: {0}")]
+    Backend(String),
+    #[error("input backend stopped")]
+    Stopped,
+}
+
+/// Capacity used for every backend channel.
+pub const CHANNEL_CAPACITY: usize = 1024;
+
+// ---------------------------------------------------------------- capture
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureCmd {
+    /// Watch the given edges of the local desktop.
+    Arm { desktop: Desktop, edges: Vec<Edge> },
+    /// Give the pointer back to the local desktop at `(x, y)`.
+    Release { x: f32, y: f32 },
+    /// Stop watching edges (keeps the OS session if possible).
+    Disarm,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureEvent {
+    /// The OS asked the user for permission (a dialog is waiting).
+    PermissionPending,
+    /// Ready; edges are armed.
+    Armed,
+    /// The pointer crossed `edge` at `(x, y)`; local input is now captured.
+    Activated {
+        edge: Edge,
+        x: f32,
+        y: f32,
+    },
+    /// Captured input while activated.
+    Input(InputEvent),
+    /// The OS ended the capture on its own (e.g. a system shortcut).
+    Deactivated,
+    Failed(String),
+}
+
+pub struct CaptureHandle {
+    pub cmd: mpsc::Sender<CaptureCmd>,
+    pub events: mpsc::Receiver<CaptureEvent>,
+}
+
+// ----------------------------------------------------------------- inject
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InjectCmd {
+    Events(Vec<InputEvent>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InjectEvent {
+    PermissionPending,
+    Ready { absolute: bool },
+    Failed(String),
+}
+
+pub struct InjectHandle {
+    pub cmd: mpsc::Sender<InjectCmd>,
+    pub events: mpsc::Receiver<InjectEvent>,
+}
+
+// -------------------------------------------------------------- clipboard
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipboardCmd {
+    /// Make `text` the local clipboard content.
+    SetText(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipboardEvent {
+    PermissionPending,
+    Ready,
+    /// The local clipboard now holds this text (changed by a local app).
+    Changed(String),
+    Failed(String),
+}
+
+pub struct ClipboardHandle {
+    pub cmd: mpsc::Sender<ClipboardCmd>,
+    pub events: mpsc::Receiver<ClipboardEvent>,
+}
+
+// --------------------------------------------------------------- platform
+
+/// Factory for the OS facilities. Starting a facility may show an OS
+/// permission dialog; that is reported as a `PermissionPending` event, never
+/// awaited here.
+pub trait Platform: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// Current monitor layout, in the coordinates used by capture/inject.
+    fn displays(&self) -> Result<Desktop, InputError>;
+    fn start_capture(&self) -> Result<CaptureHandle, InputError>;
+    fn start_inject(&self) -> Result<InjectHandle, InputError>;
+    fn start_clipboard(&self) -> Result<ClipboardHandle, InputError>;
+}
+
+/// A platform with no input support (used where nothing is implemented).
+pub struct Unsupported;
+
+impl Platform for Unsupported {
+    fn name(&self) -> &'static str {
+        "unsupported"
+    }
+    fn displays(&self) -> Result<Desktop, InputError> {
+        Err(InputError::Unsupported(std::env::consts::OS.into()))
+    }
+    fn start_capture(&self) -> Result<CaptureHandle, InputError> {
+        Err(InputError::Unsupported(std::env::consts::OS.into()))
+    }
+    fn start_inject(&self) -> Result<InjectHandle, InputError> {
+        Err(InputError::Unsupported(std::env::consts::OS.into()))
+    }
+    fn start_clipboard(&self) -> Result<ClipboardHandle, InputError> {
+        Err(InputError::Unsupported(std::env::consts::OS.into()))
+    }
+}

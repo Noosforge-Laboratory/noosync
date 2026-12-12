@@ -9,6 +9,7 @@ members = [
     "crates/discovery",
     "crates/network",
     "crates/transfer",
+    "crates/input",
     "crates/ipc",
     "crates/agent",
     "apps/cli",
@@ -22,6 +23,7 @@ default-members = [
     "crates/discovery",
     "crates/network",
     "crates/transfer",
+    "crates/input",
     "crates/ipc",
     "crates/agent",
     "apps/cli",
@@ -45,6 +47,7 @@ noosync-permissions = { path = "crates/permissions" }
 noosync-discovery = { path = "crates/discovery" }
 noosync-network = { path = "crates/network" }
 noosync-transfer = { path = "crates/transfer" }
+noosync-input = { path = "crates/input" }
 noosync-ipc = { path = "crates/ipc" }
 
 # external

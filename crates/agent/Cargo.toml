@@ -20,6 +20,7 @@ noosync-discovery.workspace = true
 noosync-network.workspace = true
 noosync-transfer.workspace = true
 noosync-ipc.workspace = true
+noosync-input.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

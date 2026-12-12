@@ -22,6 +22,14 @@ message Envelope {
     Ping ping = 30;
     Pong pong = 31;
     Error error = 40;
+    InputOpen input_open = 50;
+    InputAccept input_accept = 51;
+    InputEnter input_enter = 52;
+    InputLeave input_leave = 53;
+    InputBatch input_batch = 54;
+    InputKeepalive input_keepalive = 55;
+    InputAck input_ack = 56;
+    ClipboardText clipboard_text = 57;
   }
 }
 
@@ -134,9 +142,78 @@ enum ErrorCode {
   ERROR_CODE_INTERNAL = 12;
   // Rejected by the receiver's local policy (size or file-type limits).
   ERROR_CODE_POLICY = 13;
+  // The device is already being controlled by someone else.
+  ERROR_CODE_INPUT_BUSY = 14;
+  // The local OS refused input injection (permission dialog declined).
+  ERROR_CODE_INPUT_UNAVAILABLE = 15;
 }
 
 message Error {
   ErrorCode code = 1;
   string message = 2;
+}
+
+// ---------------------------------------------------------------- input (KVM)
+// One bidirectional stream per controller -> controlled link. Opened by the
+// controller with InputOpen; requires the INPUT permission on the controlled
+// device. Clipboard text may flow both ways on it (CLIPBOARD permission on
+// the receiving side).
+
+message DisplayRect {
+  sint32 x = 1;
+  sint32 y = 2;
+  sint32 w = 3;
+  sint32 h = 4;
+}
+
+message InputOpen {
+  // Controller's desktop (informational).
+  repeated DisplayRect displays = 1;
+}
+
+message InputAccept {
+  // Controlled desktop; the controller keeps a virtual cursor in it.
+  repeated DisplayRect displays = 1;
+  // The injector positions absolutely (uses Motion.x/y) or relatively.
+  bool absolute = 2;
+}
+
+// The pointer crossed onto the controlled device at (x, y).
+message InputEnter {
+  float x = 1;
+  float y = 2;
+}
+
+// Control returned to the controller; release everything held.
+message InputLeave {}
+
+message InputMotion { float dx = 1; float dy = 2; float x = 3; float y = 4; }
+message InputButton { uint32 code = 1; bool pressed = 2; }
+message InputScroll { float dx = 1; float dy = 2; sint32 discrete_x = 3; sint32 discrete_y = 4; }
+// `usage` is a USB HID usage code (page 0x07).
+message InputKey { uint32 usage = 1; bool pressed = 2; }
+
+message InputEventMsg {
+  oneof kind {
+    InputMotion motion = 1;
+    InputButton button = 2;
+    InputScroll scroll = 3;
+    InputKey key = 4;
+  }
+}
+
+message InputBatch {
+  repeated InputEventMsg events = 1;
+  // Controller clock (microseconds); echoed in InputAck for latency.
+  uint64 sent_us = 2;
+  // Ask the controlled side to acknowledge after injecting.
+  bool want_ack = 3;
+}
+
+message InputAck { uint64 sent_us = 1; }
+
+message InputKeepalive {}
+
+message ClipboardText {
+  string text = 1;
 }

@@ -2171,6 +2171,7 @@ dependencies = [
  "noosync-core",
  "noosync-discovery",
  "noosync-identity",
+ "noosync-input",
  "noosync-ipc",
  "noosync-network",
  "noosync-permissions",
@@ -2245,6 +2246,16 @@ dependencies = [
  "rustls",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "noosync-input"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
