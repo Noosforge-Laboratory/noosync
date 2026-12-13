@@ -151,14 +151,41 @@ pub fn devices(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut U
                 .map(|a| a.listening.iter().map(|l| l.device_id.clone()).collect())
                 .unwrap_or_default();
             for d in &s.devices {
-                device_card(ui, d, backend, ui_state);
+                let old_copy_of = older_copy_of(d, &s.devices);
+                device_card(ui, d, old_copy_of, backend, ui_state);
             }
         });
 }
 
-fn device_card(ui: &mut egui::Ui, d: &DeviceEntry, backend: &Backend, ui_state: &mut UiState) {
+/// Host part of `ip:port` (also `[v6]:port`).
+fn host_of(addr: &str) -> &str {
+    addr.rsplit_once(':')
+        .map_or(addr, |(h, _)| h)
+        .trim_matches(['[', ']'])
+}
+
+/// An offline device seen at the same host as an online one is most likely
+/// an older identity of that computer (reinstalled, or a test agent).
+fn older_copy_of<'a>(d: &DeviceEntry, all: &'a [DeviceEntry]) -> Option<&'a str> {
+    if d.connected || d.discovered {
+        return None;
+    }
+    let hosts: Vec<&str> = d.addresses.iter().map(|a| host_of(a)).collect();
+    all.iter()
+        .filter(|o| o.device_id != d.device_id && (o.connected || o.discovered))
+        .find(|o| o.addresses.iter().any(|a| hosts.contains(&host_of(a))))
+        .map(|o| o.name.as_str())
+}
+
+fn device_card(
+    ui: &mut egui::Ui,
+    d: &DeviceEntry,
+    old_copy_of: Option<&str>,
+    backend: &Backend,
+    ui_state: &mut UiState,
+) {
     let selected = ui_state.selected_device.as_deref() == Some(d.device_id.as_str());
-    let scope = ui.scope(|ui| device_card_body(ui, d, backend, ui_state, selected));
+    let scope = ui.scope(|ui| device_card_body(ui, d, old_copy_of, backend, ui_state, selected));
     if d.trusted {
         let rect = scope.response.rect;
         ui_state
@@ -181,95 +208,41 @@ fn device_card(ui: &mut egui::Ui, d: &DeviceEntry, backend: &Backend, ui_state: 
 fn device_card_body(
     ui: &mut egui::Ui,
     d: &DeviceEntry,
+    old_copy_of: Option<&str>,
     backend: &Backend,
     ui_state: &mut UiState,
     selected: bool,
 ) {
     card(ui, |ui| {
+        // Name and state on the left, "my device" switches on the right.
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                let title = ui.add(
-                    egui::Button::selectable(selected, RichText::new(&d.name).size(16.0).strong())
-                        .frame(false),
-                );
-                if title.clicked() {
-                    ui_state.selected_device = if selected {
-                        None
-                    } else {
-                        Some(d.device_id.clone())
-                    };
-                }
-                let (c, label) = device_state(d);
-                status_dot(ui, c, label);
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {}",
-                        &d.device_id[..8],
-                        d.addresses.first().cloned().unwrap_or_default()
-                    ))
-                    .weak()
-                    .monospace(),
-                );
-                if let Some(rtt) = d.rtt_ms {
-                    ui.label(RichText::new(format!("RTT {rtt:.1} ms")).weak());
-                } else if let Some(ts) = d.last_seen {
-                    ui.label(RichText::new(format!("Last seen {}", ago(ts))).weak());
-                }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if d.trusted {
+            let title = ui.add(
+                egui::Button::selectable(selected, RichText::new(&d.name).size(16.0).strong())
+                    .frame(false),
+            );
+            if title.clicked() {
+                ui_state.selected_device = if selected {
+                    None
+                } else {
+                    Some(d.device_id.clone())
+                };
+            }
+            let (c, label) = device_state(d);
+            status_dot(ui, c, label);
+            if !d.platform.is_empty() {
+                ui.label(RichText::new(&d.platform).weak().small());
+            }
+            if d.trusted {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut auto = d.auto_accept;
                     if ui
-                        .button("Revoke")
-                        .on_hover_text("Remove trust; the device must pair again.")
-                        .clicked()
+                        .checkbox(&mut auto, "Auto-accept files")
+                        .on_hover_text("Accept files from this device without asking.")
+                        .changed()
                     {
-                        backend.send(Command::Revoke(d.device_id.clone()));
-                    }
-                    if ui.button("Ping").clicked() {
-                        backend.send(Command::Ping(d.device_id.clone()));
-                    }
-                    if ui
-                        .button("Control…")
-                        .on_hover_text("Open its screen in a window and use it with this mouse and keyboard (it must allow you).")
-                        .clicked()
-                    {
-                        ui_state.open_viewer = Some((d.device_id.clone(), d.name.clone(), true));
-                    }
-                    if ui
-                        .button("View screen…")
-                        .on_hover_text("Watch its screen in a window (it must allow you).")
-                        .clicked()
-                    {
-                        ui_state.open_viewer = Some((d.device_id.clone(), d.name.clone(), false));
-                    }
-                    let listening = ui_state.audio_listening.contains(&d.device_id);
-                    if ui
-                        .button(if listening { "Stop its sound" } else { "Play its sound here" })
-                        .on_hover_text("Play this device's speaker output on this computer (it must allow \"Hear my sound\").")
-                        .clicked()
-                    {
-                        backend.send(Command::AudioListen {
+                        backend.send(Command::AutoAccept {
                             device_id: d.device_id.clone(),
-                            on: !listening,
-                        });
-                    }
-                    if ui
-                        .button("Send link…")
-                        .on_hover_text("Offer a web link (e.g. a browser tab) to this device.")
-                        .clicked()
-                    {
-                        ui_state.link_edit = Some((d.device_id.clone(), String::new()));
-                    }
-                    if ui.button("Send folder…").clicked() {
-                        backend.send(Command::PickAndSend {
-                            device_id: d.device_id.clone(),
-                            folder: true,
-                        });
-                    }
-                    if ui.button("Send files…").clicked() {
-                        backend.send(Command::PickAndSend {
-                            device_id: d.device_id.clone(),
-                            folder: false,
+                            enabled: auto,
                         });
                     }
                     let mut own = d.own_device;
@@ -286,106 +259,174 @@ fn device_card_body(
                             enabled: own,
                         });
                     }
-                    let mut auto = d.auto_accept;
-                    if ui
-                        .checkbox(&mut auto, "Auto-accept")
-                        .on_hover_text("Accept files from this device without asking.")
-                        .changed()
-                    {
-                        backend.send(Command::AutoAccept {
-                            device_id: d.device_id.clone(),
-                            enabled: auto,
-                        });
-                    }
-                } else if ui.button("Pair…").clicked() {
-                    backend.send(Command::Pair(PeerTarget::Device {
-                        device_id: d.device_id.clone(),
-                    }));
-                }
-            });
-            if let Some((id, text)) = ui_state.link_edit.as_mut()
-                && *id == d.device_id
-            {
-                let mut close = false;
-                ui.horizontal(|ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(text)
-                            .hint_text("https://…")
-                            .desired_width(360.0),
-                    );
-                    let ok = text.starts_with("http://") || text.starts_with("https://");
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.add_enabled(ok, egui::Button::new("Send")).clicked() || (ok && enter) {
-                        backend.send(Command::SendLink {
-                            device_id: d.device_id.clone(),
-                            url: text.trim().to_string(),
-                        });
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
                 });
-                if close {
-                    ui_state.link_edit = None;
-                }
             }
         });
-        if d.trusted {
+        // Identity, address and latency.
+        let mut info = vec![d.device_id.chars().take(8).collect::<String>()];
+        if let Some(a) = d.addresses.first() {
+            info.push(a.clone());
+        }
+        if let Some(rtt) = d.rtt_ms {
+            info.push(format!("RTT {rtt:.1} ms"));
+        } else if let Some(ts) = d.last_seen {
+            info.push(format!("last seen {}", ago(ts)));
+        }
+        ui.label(RichText::new(info.join(" · ")).weak().monospace());
+        if let Some(other) = old_copy_of {
+            ui.label(
+                RichText::new(format!(
+                    "Offline, at the same address as {other}: probably an older copy of it. Revoke to remove it."
+                ))
+                .color(theme::WARN),
+            );
+        }
+
+        if !d.trusted {
+            ui.add_space(4.0);
+            if ui.button("Pair…").clicked() {
+                backend.send(Command::Pair(PeerTarget::Device {
+                    device_id: d.device_id.clone(),
+                }));
+            }
+            return;
+        }
+
+        // Actions, wrapped to the card's width.
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Send files…").clicked() {
+                backend.send(Command::PickAndSend {
+                    device_id: d.device_id.clone(),
+                    folder: false,
+                });
+            }
+            if ui.button("Send folder…").clicked() {
+                backend.send(Command::PickAndSend {
+                    device_id: d.device_id.clone(),
+                    folder: true,
+                });
+            }
+            if ui
+                .button("Send link…")
+                .on_hover_text("Offer a web link (e.g. a browser tab) to this device.")
+                .clicked()
+            {
+                ui_state.link_edit = Some((d.device_id.clone(), String::new()));
+            }
+            if ui
+                .button("View screen…")
+                .on_hover_text("Watch its screen in a window (it must allow you).")
+                .clicked()
+            {
+                ui_state.open_viewer = Some((d.device_id.clone(), d.name.clone(), false));
+            }
+            if ui
+                .button("Control…")
+                .on_hover_text(
+                    "Open its screen in a window and use it with this mouse and keyboard (it must allow you).",
+                )
+                .clicked()
+            {
+                ui_state.open_viewer = Some((d.device_id.clone(), d.name.clone(), true));
+            }
+            let listening = ui_state.audio_listening.contains(&d.device_id);
+            if ui
+                .button(if listening {
+                    "Stop its sound"
+                } else {
+                    "Play its sound here"
+                })
+                .on_hover_text(
+                    "Play this device's speaker output on this computer (it must allow \"Hear my sound\").",
+                )
+                .clicked()
+            {
+                backend.send(Command::AudioListen {
+                    device_id: d.device_id.clone(),
+                    on: !listening,
+                });
+            }
+            if ui.button("Ping").clicked() {
+                backend.send(Command::Ping(d.device_id.clone()));
+            }
+            ui.add_space(12.0);
+            if ui
+                .button(RichText::new("Revoke").color(theme::ERR))
+                .on_hover_text("Remove trust; the device must pair again.")
+                .clicked()
+            {
+                backend.send(Command::Revoke(d.device_id.clone()));
+            }
+        });
+        if let Some((id, text)) = ui_state.link_edit.as_mut()
+            && *id == d.device_id
+        {
+            let mut close = false;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("This device may:").small().weak());
-                permission_toggle(
-                    ui,
-                    d,
-                    backend,
+                let edit = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text("https://…")
+                        .desired_width(360.0),
+                );
+                let ok = text.starts_with("http://") || text.starts_with("https://");
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add_enabled(ok, egui::Button::new("Send")).clicked() || (ok && enter) {
+                    backend.send(Command::SendLink {
+                        device_id: d.device_id.clone(),
+                        url: text.trim().to_string(),
+                    });
+                    close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+            if close {
+                ui_state.link_edit = None;
+            }
+        }
+
+        // What this device may do here, wrapped as well.
+        ui.add_space(6.0);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("This device may:").small().weak());
+            for (cap, label, help) in [
+                (
                     "TRANSFER",
                     "Send files",
                     "Offer files to this computer (you still accept each transfer unless auto-accept is on).",
-                );
-                permission_toggle(
-                    ui,
-                    d,
-                    backend,
+                ),
+                (
                     "INPUT",
                     "Control mouse & keyboard",
-                    "Let this device move the pointer and type on this computer when its user crosses \
-                     the screen edge. Off by default.",
-                );
-                permission_toggle(
-                    ui,
-                    d,
-                    backend,
+                    "Let this device move the pointer and type on this computer when its user crosses the screen edge.",
+                ),
+                (
                     "CLIPBOARD",
                     "Share clipboard",
-                    "Exchange copied text with this device while input sharing is linked.",
-                );
-                permission_toggle(
-                    ui,
-                    d,
-                    backend,
+                    "Exchange copied text, pictures and files with this device while input sharing is linked.",
+                ),
+                (
                     "SCREEN",
                     "View my screen",
-                    "Let this device watch this screen. You are still asked before each session unless \
-                     you turned that off.",
-                );
-                permission_toggle(
-                    ui,
-                    d,
-                    backend,
+                    "Let this device watch this screen. You are asked before each session unless it is your own device.",
+                ),
+                (
                     "REMOTE",
                     "Control my screen",
                     "While viewing, let this device use this computer's mouse and keyboard.",
-                );
-                permission_toggle(
-                    ui,
-                    d,
-                    backend,
+                ),
+                (
                     "AUDIO",
                     "Hear my sound",
                     "Let this device play what this computer plays (its speaker output).",
-                );
-            });
-        }
+                ),
+            ] {
+                permission_toggle(ui, d, backend, cap, label, help);
+            }
+        });
     });
 }
 
@@ -1167,6 +1208,42 @@ pub fn settings(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
                 ui.end_row();
             });
     });
+}
+
+#[cfg(test)]
+mod older_copy_tests {
+    use noosync_ipc::DeviceEntry;
+
+    fn dev(id: &str, addr: &str, online: bool) -> DeviceEntry {
+        DeviceEntry {
+            device_id: id.into(),
+            name: id.into(),
+            trusted: true,
+            discovered: online,
+            connected: online,
+            addresses: vec![addr.into()],
+            platform: String::new(),
+            version: String::new(),
+            capabilities: vec![],
+            auto_accept: false,
+            own_device: false,
+            last_seen: None,
+            rtt_ms: None,
+        }
+    }
+
+    #[test]
+    fn offline_device_at_an_online_ones_host_is_flagged() {
+        let all = vec![
+            dev("new", "192.168.1.114:47820", true),
+            dev("old", "192.168.1.114:33604", false),
+            dev("other", "192.168.1.50:47820", false),
+        ];
+        assert_eq!(super::older_copy_of(&all[1], &all), Some("new"));
+        assert_eq!(super::older_copy_of(&all[0], &all), None);
+        assert_eq!(super::older_copy_of(&all[2], &all), None);
+        assert_eq!(super::host_of("[fe80::1]:47820"), "fe80::1");
+    }
 }
 
 #[cfg(test)]
