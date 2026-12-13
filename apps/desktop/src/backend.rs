@@ -105,6 +105,10 @@ pub enum Command {
     SendCopiedLink {
         device_id: String,
     },
+    SendText {
+        device_id: String,
+        text: String,
+    },
     RemoteConfigure {
         ask: Option<bool>,
         max_fps: Option<u32>,
@@ -514,6 +518,10 @@ async fn run_command(
         }
         Command::RemoteDisconnect(device_id) => {
             client.call(Request::RemoteDisconnect { device_id }).await?;
+        }
+        Command::SendText { device_id, text } => {
+            client.call(Request::SendText { device_id, text }).await?;
+            notice(state, "Text sent to the other device's clipboard.", false);
         }
         Command::SendCopiedLink { device_id } => {
             client.call(Request::SendCopiedLink { device_id }).await?;

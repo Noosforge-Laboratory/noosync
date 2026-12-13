@@ -52,6 +52,14 @@ pub enum CaptureEvent {
     Input(InputEvent),
     /// The OS ended the capture on its own (e.g. a system shortcut).
     Deactivated,
+    /// Something was dragged to `edge` and dropped on the catcher there:
+    /// it is meant for the device beyond that edge.
+    Dropped {
+        edge: Edge,
+        x: f32,
+        y: f32,
+        data: DropData,
+    },
     Failed(String),
 }
 
@@ -79,14 +87,32 @@ pub struct InjectHandle {
     pub events: mpsc::Receiver<InjectEvent>,
 }
 
+// ---------------------------------------------------------- drag and drop
+
+/// What a drag and drop carried.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DropData {
+    pub files: Vec<std::path::PathBuf>,
+    /// An http(s) address (a dragged link or browser tab icon).
+    pub url: Option<String>,
+    pub text: Option<String>,
+}
+
+impl DropData {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.url.is_none() && self.text.is_none()
+    }
+}
+
 // -------------------------------------------------------------- clipboard
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipboardCmd {
     /// Make `text` the local clipboard content.
     SetText(String),
-    /// Put a PNG image on the local clipboard.
-    SetImage(Vec<u8>),
+    /// Put a PNG image on the local clipboard, with the text copied along
+    /// with it if any (so pasting into a text field still works).
+    SetImage { png: Vec<u8>, text: Option<String> },
     /// Put local files on the clipboard (as if copied in the file manager).
     SetFiles(Vec<std::path::PathBuf>),
 }
@@ -97,8 +123,11 @@ pub enum ClipboardEvent {
     Ready,
     /// The local clipboard now holds this text (changed by a local app).
     Changed(String),
-    /// The local clipboard now holds an image (PNG).
-    ChangedImage(Vec<u8>),
+    /// The local clipboard now holds an image (PNG), maybe with text.
+    ChangedImage {
+        png: Vec<u8>,
+        text: Option<String>,
+    },
     /// Files were copied in a local file manager.
     ChangedFiles(Vec<std::path::PathBuf>),
     Failed(String),

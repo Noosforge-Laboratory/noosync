@@ -276,6 +276,9 @@ message ClipboardText {
 // purpose "clipboard" instead.
 message ClipboardImage {
   bytes png = 1;
+  // Text copied together with the picture (cells from a spreadsheet, a
+  // paragraph from a word processor); empty when there is none.
+  string text = 2;
 }
 
 // ------------------------------------------------------------ remote desktop

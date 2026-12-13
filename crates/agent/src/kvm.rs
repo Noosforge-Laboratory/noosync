@@ -80,19 +80,35 @@ struct ClipHub {
 #[derive(Debug)]
 enum ClipItem {
     Text(String),
-    /// PNG bytes.
-    Image(Vec<u8>),
+    /// PNG bytes, and the text copied with them.
+    Image {
+        png: Vec<u8>,
+        text: Option<String>,
+    },
     Files(Vec<std::path::PathBuf>),
 }
 
 impl ClipItem {
+    /// Short description for the log (never the content itself).
+    fn describe(&self) -> String {
+        match self {
+            Self::Text(t) => format!("text ({} bytes)", t.len()),
+            Self::Image { png, text } => format!(
+                "image ({} KiB{})",
+                png.len() / 1024,
+                if text.is_some() { ", with text" } else { "" }
+            ),
+            Self::Files(f) => format!("{} file(s)", f.len()),
+        }
+    }
+
     /// Same content gives the same value on one machine. Files compare by
     /// name and size, so the copies delivered here match what was sent.
     fn fingerprint(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         match self {
             Self::Text(t) => (0u8, t).hash(&mut h),
-            Self::Image(b) => (1u8, b).hash(&mut h),
+            Self::Image { png, text } => (1u8, png, text).hash(&mut h),
             Self::Files(paths) => {
                 let mut v: Vec<(String, u64)> = paths
                     .iter()
@@ -429,7 +445,7 @@ fn ensure_clipboard(inner: &Arc<Inner>) {
         while let Some(ev) = events.recv().await {
             match ev {
                 ClipboardEvent::Changed(_)
-                | ClipboardEvent::ChangedImage(_)
+                | ClipboardEvent::ChangedImage { .. }
                 | ClipboardEvent::ChangedFiles(_) => {
                     let cfg = inner.cfg().kvm;
                     if let ClipboardEvent::Changed(t) = &ev {
@@ -444,10 +460,18 @@ fn ensure_clipboard(inner: &Arc<Inner>) {
                         ClipboardEvent::Changed(t) if t.len() <= cfg.clipboard_max_bytes => {
                             ClipItem::Text(t)
                         }
-                        ClipboardEvent::ChangedImage(b)
-                            if b.len() <= cfg.clipboard_image_max_bytes =>
+                        ClipboardEvent::ChangedImage { png, text }
+                            if png.len() <= cfg.clipboard_image_max_bytes =>
                         {
-                            ClipItem::Image(b)
+                            let text = text
+                                .filter(|t| !t.is_empty() && t.len() <= cfg.clipboard_max_bytes);
+                            ClipItem::Image { png, text }
+                        }
+                        // Too big a picture: the text alone still goes.
+                        ClipboardEvent::ChangedImage { text: Some(t), .. }
+                            if !t.is_empty() && t.len() <= cfg.clipboard_max_bytes =>
+                        {
+                            ClipItem::Text(t)
                         }
                         ClipboardEvent::ChangedFiles(f) if !f.is_empty() => ClipItem::Files(f),
                         _ => continue,
@@ -469,6 +493,7 @@ fn ensure_clipboard(inner: &Arc<Inner>) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if applied != Some(fp.0) {
+                        tracing::info!(what = fp.1.describe(), "local clipboard changed; sending");
                         let _ = inner.kvm.clip.out.send(fp.1);
                     }
                 }
@@ -518,12 +543,16 @@ fn apply_remote_clipboard(inner: &Inner, peer: DeviceId, item: ClipItem) {
     let cfg = inner.cfg().kvm;
     let fits = match &item {
         ClipItem::Text(t) => t.len() <= cfg.clipboard_max_bytes,
-        ClipItem::Image(b) => b.len() <= cfg.clipboard_image_max_bytes && b.starts_with(b"\x89PNG"),
+        ClipItem::Image { png, .. } => {
+            png.len() <= cfg.clipboard_image_max_bytes && png.starts_with(b"\x89PNG")
+        }
         ClipItem::Files(f) => !f.is_empty(),
     };
     if !fits || !clipboard_allowed(inner, peer) {
+        tracing::info!(peer = %peer.short(), what = item.describe(), fits, "clipboard from peer not applied");
         return;
     }
+    tracing::info!(peer = %peer.short(), what = item.describe(), "clipboard from peer applied");
     *inner
         .kvm
         .clip
@@ -540,11 +569,77 @@ fn apply_remote_clipboard(inner: &Inner, peer: DeviceId, item: ClipItem) {
     {
         let cmd_item = match item {
             ClipItem::Text(t) => ClipboardCmd::SetText(t),
-            ClipItem::Image(b) => ClipboardCmd::SetImage(b),
+            ClipItem::Image { png, text } => ClipboardCmd::SetImage { png, text },
             ClipItem::Files(f) => ClipboardCmd::SetFiles(f),
         };
         let _ = cmd.try_send(cmd_item);
     }
+}
+
+/// Something dragged to an edge and dropped there: files go as a transfer,
+/// a web address opens on the peer (moving a browser tab), text lands on
+/// its clipboard. Nothing dropped is ever opened or run here.
+async fn deliver_drop(
+    inner: Arc<Inner>,
+    peer: DeviceId,
+    data: noosync_input::backend::DropData,
+    link_out: Option<mpsc::Sender<pb::Envelope>>,
+) {
+    let mut done = Vec::new();
+    if !data.files.is_empty() {
+        match crate::transfers::start_send(&inner, peer, data.files.clone()).await {
+            Ok(_) => done.push(format!("{} file(s)", data.files.len())),
+            Err(e) => tracing::warn!("dropped files not sent: {e}"),
+        }
+    }
+    if let Some(url) = &data.url {
+        match crate::links::send(&inner, peer, url, None).await {
+            Ok(()) => done.push("a link".into()),
+            Err(e) => tracing::warn!("dropped link not sent: {e}"),
+        }
+    }
+    if let (Some(text), Some(out)) = (&data.text, &link_out)
+        && data.url.is_none()
+        && clipboard_allowed(&inner, peer)
+        && text.len() <= inner.cfg().kvm.clipboard_max_bytes
+    {
+        let env = pb::Envelope::new(Body::ClipboardText(pb::ClipboardText {
+            text: text.clone(),
+        }));
+        if out.send(env).await.is_ok() {
+            done.push("text (on its clipboard)".into());
+        }
+    }
+    tracing::info!(peer = %peer.short(), sent = ?done, "drop delivered");
+    inner.kvm.update(|i| {
+        i.message = Some(if done.is_empty() {
+            "Nothing from the drop could be sent.".into()
+        } else {
+            format!("Sent {} to the other device.", done.join(", "))
+        })
+    });
+    inner.kvm_changed();
+}
+
+/// Put `text` on `peer`'s clipboard (over the input link's clipboard sync).
+pub(crate) fn send_text(inner: &Inner, peer: DeviceId, text: String) -> Result<(), AgentError> {
+    if !clipboard_allowed(inner, peer) {
+        return Err(AgentError::Invalid(
+            "clipboard sharing with that device is off or not allowed".into(),
+        ));
+    }
+    if text.len() > inner.cfg().kvm.clipboard_max_bytes {
+        return Err(AgentError::Invalid(
+            "the text is too long for the clipboard".into(),
+        ));
+    }
+    inner
+        .kvm
+        .clip
+        .out
+        .send(Arc::new(ClipItem::Text(text)))
+        .map(|_| ())
+        .map_err(|_| AgentError::Invalid("no input link to that device is open".into()))
 }
 
 /// The text last copied on this computer (while clipboard sync runs).
@@ -613,7 +708,10 @@ async fn run_link(
                 item = clip.recv() => match item {
                     Ok(item) if clipboard_allowed(&inner, peer) => match &*item {
                         ClipItem::Text(t) => pb::Envelope::new(Body::ClipboardText(pb::ClipboardText { text: t.clone() })),
-                        ClipItem::Image(b) => pb::Envelope::new(Body::ClipboardImage(pb::ClipboardImage { png: b.clone() })),
+                        ClipItem::Image { png, text } => pb::Envelope::new(Body::ClipboardImage(pb::ClipboardImage {
+                            png: png.clone(),
+                            text: text.clone().unwrap_or_default(),
+                        })),
                         ClipItem::Files(files) => {
                             // Sent ahead as a transfer, so Paste there is instant.
                             let (inner, files) = (inner.clone(), files.clone());
@@ -645,9 +743,14 @@ async fn run_link(
                 Some(Body::ClipboardText(c)) => {
                     apply_remote_clipboard(&inner, peer, ClipItem::Text(c.text))
                 }
-                Some(Body::ClipboardImage(c)) => {
-                    apply_remote_clipboard(&inner, peer, ClipItem::Image(c.png))
-                }
+                Some(Body::ClipboardImage(c)) => apply_remote_clipboard(
+                    &inner,
+                    peer,
+                    ClipItem::Image {
+                        png: c.png,
+                        text: Some(c.text).filter(|t| !t.is_empty()),
+                    },
+                ),
                 Some(body) => {
                     if inbound.send(body).await.is_err() {
                         break;
@@ -1186,6 +1289,18 @@ async fn controller(inner: Arc<Inner>) {
                                         inner.kvm_changed();
                                     }
                                 }
+                            }
+                        }
+                        CaptureEvent::Dropped { edge, x, y, data } => {
+                            let fraction = local.fraction(edge, x, y);
+                            let target = neighbors
+                                .iter()
+                                .find(|(z, _)| z.edge == edge && z.contains(fraction))
+                                .or_else(|| neighbors.iter().find(|(z, _)| z.edge == edge))
+                                .map(|(_, p)| *p);
+                            if let Some(peer) = target {
+                                let link_out = links.get(&peer).map(|l| l.out.clone());
+                                tokio::spawn(deliver_drop(inner.clone(), peer, data, link_out));
                             }
                         }
                         CaptureEvent::Deactivated => {

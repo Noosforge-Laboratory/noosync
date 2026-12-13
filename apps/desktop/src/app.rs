@@ -552,11 +552,17 @@ impl eframe::App for NoosyncApp {
         self.dock.show(&ctx, &devices);
         for a in std::mem::take(&mut self.dock.actions) {
             match a {
-                crate::dock::DockAction::SendFiles { device_id, paths } => {
+                crate::dock::DockAction::Files { device_id, paths } => {
                     self.backend.send(Command::Send { device_id, paths });
                 }
-                crate::dock::DockAction::SendCopiedLink { device_id } => {
+                crate::dock::DockAction::CopiedLink { device_id } => {
                     self.backend.send(Command::SendCopiedLink { device_id });
+                }
+                crate::dock::DockAction::Link { device_id, url } => {
+                    self.backend.send(Command::SendLink { device_id, url });
+                }
+                crate::dock::DockAction::Text { device_id, text } => {
+                    self.backend.send(Command::SendText { device_id, text });
                 }
             }
         }

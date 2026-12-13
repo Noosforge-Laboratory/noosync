@@ -69,6 +69,34 @@ The GDI fallback after a UAC prompt was not exercised.
 - **Measured:** the laptop copied `https://example.com/?noosync-tab-test` with `wl-copy`, then ran `noosync tab NHUT-NGUYEN`. Chrome processes started on the PC within 4 s, and the PC's link list showed the link from may-chinh.
 - **Not yet checked by hand:** the dock window itself (look, dropping onto it). Its drop sends through the same request as the main window's drop area.
 
+## Dragging files, links and tabs between the machines
+- **PC → laptop, across the screen edge.**
+  - Drag a file from Explorer, a link, or a browser tab's address-bar icon to the edge where the laptop is.
+  - While the left button is held the pointer does not cross. Instead a small "Drop here" window appears at the edge under the pointer (OLE `IDropTarget`, `crates/input/src/win_catcher.rs`).
+  - Dropping there sends it on:
+    - files as a normal transfer (own devices accept without a prompt);
+    - a web address opens in the laptop's browser;
+    - other text lands on the laptop's clipboard.
+  - The window disappears when the button is released elsewhere.
+  - A browser tab dragged by its strip cannot be caught by any program (the browser handles that itself). Drag the icon left of the address, or any link.
+- **Laptop → PC: the dock.**
+  - GNOME Wayland gives no program the contents of a drag that leaves its windows, so the edge trick is impossible in this direction.
+  - The dock is a small X11 window, running through XWayland (`apps/desktop/src/dock_x11.rs`). It speaks XDND itself and asks to stay above other windows.
+  - Drop files, links or a tab's address-bar icon on a device's tile. Clicking a tile sends the copied link.
+  - The toolkit's own window could not do this: winit has no drag and drop on Wayland, and on X11 it only takes local files.
+- **The dock on Windows** registers its own OLE drop target, so it also takes links and text, not only files.
+- **Measured (13 Dec 2026):**
+  - **XDND drop on the laptop dock:** the test tool `apps/desktop/examples/xdnd_source.rs` acted as a drag source and dropped `https://example.com/?noosync-dock-drop-test` on the tile. The dock accepted it, the PC logged `link_received`, and Chrome started on the PC.
+  - **OLE drag to the PC's left edge, link:** a WinForms `DoDragDrop` source was driven by synthetic mouse input to the laptop's zone (left edge, 90–100%). The catcher took the drop (`effect: Copy`), and the laptop logged `link_received`.
+  - **OLE drag to the PC's left edge, file:** the same drive with a 3 MB file; it arrived in the laptop's Downloads/Noosync with identical SHA-256.
+  - **Not yet tried by hand:** dragging from Wayland-native apps (Nautilus, Chrome) onto the X11 dock. That relies on Mutter passing Wayland drags to XWayland windows.
+
+## Copy and paste: picture plus text
+- **Problem:** copying from Office, LibreOffice or OneNote puts both a picture and text on the clipboard. Before, only the picture went across, so pasting into a text field on the other machine gave nothing.
+- **Fix:** the picture and its text now travel together (`ClipboardImage.text`), and the receiver offers both.
+- **Linux text format:** now taken from whichever type the copying app offers (`text/plain;charset=utf-8`, `text/plain`, `UTF8_STRING`, `STRING`), not only the first.
+- **Logging:** each clipboard change sent or applied is logged with its kind and size, never its content, so a failed copy can be traced.
+
 ## Copy and paste of files and images
 Clipboard sync carries text, **images** and **files** between devices that allow `CLIPBOARD`.
 

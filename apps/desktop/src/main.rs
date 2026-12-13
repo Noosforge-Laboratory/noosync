@@ -9,6 +9,8 @@ mod app;
 mod backend;
 mod components;
 mod dock;
+#[cfg(target_os = "linux")]
+mod dock_x11;
 mod layout_editor;
 mod screens;
 mod theme;

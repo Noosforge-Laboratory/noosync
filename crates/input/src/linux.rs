@@ -51,7 +51,10 @@ const URI_LIST_MIME: &str = "text/uri-list";
 fn offer_mimes(cmd: &ClipboardCmd) -> &'static [&'static str] {
     match cmd {
         ClipboardCmd::SetText(_) => &[TEXT_MIME, "text/plain", "UTF8_STRING"],
-        ClipboardCmd::SetImage(_) => &[PNG_MIME],
+        ClipboardCmd::SetImage { text: None, .. } => &[PNG_MIME],
+        ClipboardCmd::SetImage { text: Some(_), .. } => {
+            &[PNG_MIME, TEXT_MIME, "text/plain", "UTF8_STRING"]
+        }
         ClipboardCmd::SetFiles(_) => &[GNOME_FILES_MIME, URI_LIST_MIME, TEXT_MIME, "text/plain"],
     }
 }
@@ -60,7 +63,13 @@ fn offer_mimes(cmd: &ClipboardCmd) -> &'static [&'static str] {
 fn offer_bytes(cmd: &ClipboardCmd, mime: &str) -> Vec<u8> {
     match cmd {
         ClipboardCmd::SetText(t) => t.as_bytes().to_vec(),
-        ClipboardCmd::SetImage(b) => b.clone(),
+        ClipboardCmd::SetImage { png, text } => {
+            if mime == PNG_MIME {
+                png.clone()
+            } else {
+                text.clone().unwrap_or_default().into_bytes()
+            }
+        }
         ClipboardCmd::SetFiles(files) => {
             let uris: Vec<String> = files.iter().map(|p| file_uri(p)).collect();
             match mime {
@@ -499,6 +508,34 @@ enum Work {
 /// Read a clipboard pipe to EOF. Mutter hands out a non-blocking pipe, so
 /// "would block" means "not written yet": wait briefly and retry until
 /// `limit` passes.
+/// Read the current selection in one MIME type (None on any failure).
+async fn read_selection(
+    cb: &Clipboard,
+    session: &ashpd::desktop::Session<RemoteDesktop>,
+    mime: &str,
+) -> Option<Vec<u8>> {
+    let fd = match cb.selection_read(session, mime).await {
+        Ok(fd) => fd,
+        Err(e) => {
+            tracing::debug!(mime, "clipboard read failed: {e}");
+            return None;
+        }
+    };
+    let read = tokio::task::spawn_blocking(move || {
+        read_pipe(
+            std::fs::File::from(std::os::fd::OwnedFd::from(fd)),
+            Duration::from_secs(3),
+        )
+    });
+    match tokio::time::timeout(Duration::from_secs(4), read).await {
+        Ok(Ok(Ok(buf))) => Some(buf),
+        other => {
+            tracing::debug!(mime, "clipboard read failed: {other:?}");
+            None
+        }
+    }
+}
+
 fn read_pipe(mut f: std::fs::File, limit: Duration) -> std::io::Result<Vec<u8>> {
     let deadline = std::time::Instant::now() + limit;
     let mut buf = Vec::new();
@@ -739,43 +776,43 @@ async fn run_session(
                     tracing::debug!(cb = cb.is_some(), clip = clip.is_some(), "clipboard change ignored: not attached");
                     continue;
                 };
-                // Files copied in the file manager, else an image, else text.
+                // Files copied in the file manager, else an image (with
+                // its text, if any), else text.
                 let mimes = info.mime_types();
                 let has = |m: &str| mimes.iter().any(|x| x == m);
-                let (mime, kind) = if has(GNOME_FILES_MIME) {
-                    (GNOME_FILES_MIME, 2)
-                } else if has(URI_LIST_MIME) && !has(TEXT_MIME) {
-                    (URI_LIST_MIME, 2)
+                let text_mime = [TEXT_MIME, "text/plain", "UTF8_STRING", "STRING"]
+                    .into_iter()
+                    .find(|m| has(m));
+                let ev = if has(GNOME_FILES_MIME) || (has(URI_LIST_MIME) && text_mime.is_none()) {
+                    let mime = if has(GNOME_FILES_MIME) { GNOME_FILES_MIME } else { URI_LIST_MIME };
+                    read_selection(cb, &session, mime).await.and_then(|buf| {
+                        let files = parse_file_uris(&String::from_utf8_lossy(&buf));
+                        (!files.is_empty()).then_some(ClipboardEvent::ChangedFiles(files))
+                    })
                 } else if has(PNG_MIME) {
-                    (PNG_MIME, 1)
-                } else {
-                    (TEXT_MIME, 0)
-                };
-                let fd = cb.selection_read(&session, mime).await;
-                if let Err(e) = &fd {
-                    tracing::debug!("clipboard read failed: {e}");
-                }
-                if let Ok(fd) = fd {
-                    let read = tokio::task::spawn_blocking(move || {
-                        read_pipe(std::fs::File::from(std::os::fd::OwnedFd::from(fd)), Duration::from_secs(3))
-                    });
-                    let got = tokio::time::timeout(Duration::from_secs(4), read).await;
-                    if !matches!(got, Ok(Ok(Ok(_)))) {
-                        tracing::debug!("clipboard read failed: {got:?}");
-                    }
-                    if let Ok(Ok(Ok(buf))) = got {
-                        let ev = match kind {
-                            2 => {
-                                let files = parse_file_uris(&String::from_utf8_lossy(&buf));
-                                (!files.is_empty()).then_some(ClipboardEvent::ChangedFiles(files))
-                            }
-                            1 => Some(ClipboardEvent::ChangedImage(buf)),
-                            _ => String::from_utf8(buf).ok().map(ClipboardEvent::Changed),
-                        };
-                        if let Some(ev) = ev {
-                            let _ = c.try_send(ev);
+                    match read_selection(cb, &session, PNG_MIME).await {
+                        Some(png) => {
+                            let text = match text_mime {
+                                Some(m) => read_selection(cb, &session, m)
+                                    .await
+                                    .and_then(|b| String::from_utf8(b).ok()),
+                                None => None,
+                            };
+                            Some(ClipboardEvent::ChangedImage { png, text })
                         }
+                        None => None,
                     }
+                } else if let Some(m) = text_mime {
+                    read_selection(cb, &session, m)
+                        .await
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .map(ClipboardEvent::Changed)
+                } else {
+                    tracing::debug!(?mimes, "clipboard holds nothing we carry");
+                    None
+                };
+                if let Some(ev) = ev {
+                    let _ = c.try_send(ev);
                 }
             }
             t = async { transfers.as_mut()?.next().await }, if transfers.is_some() => {

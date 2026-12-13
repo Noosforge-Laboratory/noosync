@@ -327,6 +327,7 @@ fn start_capture_threads(
         wheel_y: 0,
         wheel_x: 0,
     });
+    crate::win_catcher::start();
     let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
     let hook_etx = etx.clone();
     spawn("noosync-hooks", move || {
@@ -473,6 +474,12 @@ fn on_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
             .find(|m| x >= m.x && x <= m.x + m.w && y >= m.y && y <= m.y + m.h)
             .copied()
             .unwrap_or(Rect::new(x, y, 0, 0));
+        // Left button held: maybe a file or link is being dragged. Offer the
+        // edge catcher instead of crossing (a drop there goes across).
+        if crate::win_catcher::left_button_down() {
+            crate::win_catcher::show(edge, x, y, mon, st.tx.clone());
+            return None;
+        }
         st.anchor = (mon.x + mon.w / 2, mon.y + mon.h / 2);
         st.active = true;
         st.wheel_x = 0;
@@ -742,7 +749,9 @@ unsafe extern "system" fn clip_wndproc(
             match pending.last() {
                 // SAFETY (all three): as above.
                 Some(ClipboardCmd::SetText(text)) => unsafe { write_text(hwnd, text) },
-                Some(ClipboardCmd::SetImage(png)) => unsafe { write_image(hwnd, png) },
+                Some(ClipboardCmd::SetImage { png, text }) => unsafe {
+                    write_image(hwnd, png, text.as_deref())
+                },
                 Some(ClipboardCmd::SetFiles(files)) => unsafe { write_files(hwnd, files) },
                 None => {}
             }
@@ -804,7 +813,13 @@ unsafe fn read_clipboard(hwnd: HWND) -> Option<ClipboardEvent> {
         if (IsClipboardFormatAvailable(png) != 0 || IsClipboardFormatAvailable(CF_DIB) != 0)
             && let Some(img) = read_image(hwnd, png)
         {
-            return Some(ClipboardEvent::ChangedImage(img));
+            // Office and similar apps put text next to the picture.
+            let text = if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+                read_text(hwnd)
+            } else {
+                None
+            };
+            return Some(ClipboardEvent::ChangedImage { png: img, text });
         }
         read_text(hwnd).map(ClipboardEvent::Changed)
     }
@@ -975,7 +990,7 @@ unsafe fn set_global(format: u32, bytes: &[u8]) {
     }
 }
 
-unsafe fn write_image(hwnd: HWND, png_bytes: &[u8]) {
+unsafe fn write_image(hwnd: HWND, png_bytes: &[u8], text: Option<&str>) {
     let Some((w, h, rgba)) = png_to_rgba(png_bytes) else {
         return;
     };
@@ -1004,6 +1019,11 @@ unsafe fn write_image(hwnd: HWND, png_bytes: &[u8]) {
         // PNG first: browsers and editors prefer it (keeps transparency).
         set_global(registered_format("PNG"), png_bytes);
         set_global(CF_DIB, &dib);
+        if let Some(t) = text {
+            let w = wide(t);
+            let bytes: Vec<u8> = w.iter().flat_map(|u| u.to_le_bytes()).collect();
+            set_global(CF_UNICODETEXT, &bytes);
+        }
         CloseClipboard();
     }
 }

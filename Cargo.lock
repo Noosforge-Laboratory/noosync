@@ -2443,12 +2443,14 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "noosync-core",
+ "noosync-input",
  "noosync-ipc",
  "noosync-protocol",
  "noosync-screen",
  "rfd",
  "tokio",
  "tracing",
+ "x11rb",
 ]
 
 [[package]]
@@ -2488,6 +2490,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "zbus 5.19.0",
 ]

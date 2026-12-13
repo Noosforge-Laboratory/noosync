@@ -394,11 +394,46 @@ async fn copied_images_and_files_reach_the_other_clipboard() {
 
     // An image: the PNG bytes arrive unchanged.
     let png = [&b"\x89PNG\r\n\x1a\n"[..], &[7u8; 100]].concat();
-    ca.1.send(ClipboardEvent::ChangedImage(png.clone()))
-        .await
-        .unwrap();
-    assert_eq!(recv(&mut cb.0).await, ClipboardCmd::SetImage(png.clone()));
-    cb.1.send(ClipboardEvent::ChangedImage(png)).await.unwrap();
+    ca.1.send(ClipboardEvent::ChangedImage {
+        png: png.clone(),
+        text: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        recv(&mut cb.0).await,
+        ClipboardCmd::SetImage {
+            png: png.clone(),
+            text: None
+        }
+    );
+    cb.1.send(ClipboardEvent::ChangedImage {
+        png: png.clone(),
+        text: None,
+    })
+    .await
+    .unwrap();
+    // Cells copied from a spreadsheet: picture and text travel together.
+    let cells = "A1\tB1\n1\t2".to_string();
+    ca.1.send(ClipboardEvent::ChangedImage {
+        png: png.clone(),
+        text: Some(cells.clone()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        recv(&mut cb.0).await,
+        ClipboardCmd::SetImage {
+            png: png.clone(),
+            text: Some(cells.clone())
+        }
+    );
+    cb.1.send(ClipboardEvent::ChangedImage {
+        png,
+        text: Some(cells),
+    })
+    .await
+    .unwrap();
 
     // Files: copied on A, delivered to B's cache, then put on B's
     // clipboard; no transfer prompt even though auto-accept is off.

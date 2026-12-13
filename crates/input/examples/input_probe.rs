@@ -159,6 +159,9 @@ async fn capture(p: &dyn Platform, edge: Edge) {
             Some(CaptureEvent::PermissionPending) => {
                 println!("answer the system permission dialog...")
             }
+            Some(CaptureEvent::Dropped { edge, data, .. }) => {
+                println!("dropped at the {} edge: {data:?}", edge.name())
+            }
             Some(CaptureEvent::Activated { edge, x, y }) => {
                 rounds += 1;
                 println!(

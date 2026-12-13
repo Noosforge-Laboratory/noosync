@@ -174,6 +174,11 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             crate::links::send(inner, id, &url, None).await?;
             ResponseData::Done
         }
+        Request::SendText { device_id, text } => {
+            let id = parse_id(&device_id)?;
+            crate::kvm::send_text(inner, id, text)?;
+            ResponseData::Done
+        }
         Request::RemoteResetScreens => {
             for f in ["screencast-all.token", "screencast.token"] {
                 let p = inner.paths.data_dir.join(f);

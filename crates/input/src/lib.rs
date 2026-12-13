@@ -11,7 +11,19 @@ pub mod mock;
 #[cfg(windows)]
 mod win;
 
+#[cfg(windows)]
+mod win_catcher;
+#[cfg(windows)]
+pub mod win_drop;
+
 pub use backend::{InputError, Platform};
+
+/// Text of the drop catcher shown when something is dragged to an edge
+/// (Windows; elsewhere nothing happens).
+pub fn set_drop_label(_text: &str) {
+    #[cfg(windows)]
+    win_catcher::set_label(_text);
+}
 pub use event::InputEvent;
 pub use layout::{Desktop, Edge, Rect};
 

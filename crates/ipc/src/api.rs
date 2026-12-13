@@ -140,6 +140,11 @@ pub enum Request {
     SendCopiedLink {
         device_id: String,
     },
+    /// Put text on another device's clipboard (text dropped on the dock).
+    SendText {
+        device_id: String,
+        text: String,
+    },
     /// Forget which screens were chosen in the system's screen-sharing
     /// dialog (Linux): the next session asks again.
     RemoteResetScreens,

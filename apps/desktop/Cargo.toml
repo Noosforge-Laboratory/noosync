@@ -20,3 +20,9 @@ tracing.workspace = true
 tokio.workspace = true
 eframe.workspace = true
 rfd.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+noosync-input.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
