@@ -7,6 +7,14 @@ uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Organisation policy file (`/etc/noosync/policy.toml`,
+  `%ProgramData%\Noosync\policy.toml`): denied capabilities, allowed
+  devices, forced approvals, locked settings; `noosync policy [check]`;
+  "Managed by" banner and locked controls in the app.
+- Size-rotated agent log file; `noosync diag` report; `noosync audit --csv`.
+- Local aliases for paired devices (`noosync alias`, Rename in the app).
+- Recovery after sleep and network changes.
+- CI workflow and `cargo deny` dependency checks.
 - Device identity (Ed25519 certificate, BLAKE3 device ID).
 - mDNS discovery and manual `host:port` connections.
 - Pairing with a 6-digit code derived from the TLS session; both users must

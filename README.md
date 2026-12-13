@@ -47,6 +47,7 @@ See [INSTALLATION.md](docs/INSTALLATION.md) for details.
 * [Protocol](docs/protocol/PROTOCOL.md) · [Threat model](docs/security/THREAT_MODEL.md)
 * [Platform compatibility](docs/platform/PLATFORM_COMPATIBILITY.md) · [Windows test procedure](docs/platform/WINDOWS_TEST_PROCEDURE.md)
 * [Performance results](docs/performance/RESULTS.md)
+* [Running Noosync in an organisation](docs/admin/ENTERPRISE.md) (policy, logs, diagnostics, audit export)
 * [Product requirements](docs/product/PRD.md) · [Gap analysis](docs/product/GAP_ANALYSIS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 * [Development](docs/development/DEVELOPMENT.md) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
