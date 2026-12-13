@@ -42,6 +42,13 @@ pub enum Request {
         device_id: String,
         enabled: bool,
     },
+    /// Local name for a paired device; `None` or blank goes back to the
+    /// name the device reports.
+    SetAlias {
+        device_id: String,
+        #[serde(default)]
+        alias: Option<String>,
+    },
     SetCapabilities {
         device_id: String,
         capabilities: Vec<String>,
@@ -409,6 +416,26 @@ pub struct StatusInfo {
     pub max_transfer_size: u64,
     #[serde(default)]
     pub blocked_extensions: Vec<String>,
+    /// Organisation policy in force on this computer, if any.
+    #[serde(default)]
+    pub policy: Option<PolicyInfo>,
+}
+
+/// An administrator's policy file and what it locks (see `noosync_core::Policy`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyInfo {
+    pub path: PathBuf,
+    pub organization: String,
+    /// Human-readable list of active rules.
+    pub rules: Vec<String>,
+    pub deny_capabilities: Vec<String>,
+    pub require_transfer_approval: bool,
+    pub forbid_own_device: bool,
+    pub download_dir_locked: bool,
+    pub kvm_locked: bool,
+    /// Remote sessions hosted here always ask.
+    #[serde(default)]
+    pub remote_ask_locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -430,6 +457,12 @@ pub struct DeviceEntry {
     pub own_device: bool,
     pub last_seen: Option<i64>,
     pub rtt_ms: Option<f64>,
+    /// The user's local name for the device (then `name` shows it).
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// The name the device reports, when an alias replaces it in `name`.
+    #[serde(default)]
+    pub reported_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

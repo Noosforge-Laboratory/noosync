@@ -64,6 +64,8 @@ pub(crate) struct KvmState {
     /// Open links per peer (both directions); the clipboard rides on them.
     links_up: Mutex<HashMap<DeviceId, usize>>,
     clip_last: Mutex<Option<ClipboardActivity>>,
+    /// Wakes links waiting to reconnect (network change, resume from sleep).
+    retry_now: tokio::sync::Notify,
 }
 
 pub(crate) struct Injector {
@@ -157,6 +159,7 @@ impl KvmState {
             controllers: Mutex::default(),
             links_up: Mutex::default(),
             clip_last: Mutex::default(),
+            retry_now: tokio::sync::Notify::new(),
             clip: ClipHub {
                 cmd: Mutex::default(),
                 out,
@@ -1159,8 +1162,20 @@ async fn neighbor_link(
                 }
             }
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+            // The network came back or changed: try at once.
+            _ = inner.kvm.retry_now.notified() => backoff = Duration::from_secs(2),
+        }
+    }
+}
+
+impl KvmState {
+    /// Make every link that is waiting to reconnect try again now.
+    pub fn retry_links_now(&self) {
+        self.retry_now.notify_waiters();
     }
 }
 

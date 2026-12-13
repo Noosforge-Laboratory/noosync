@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use noosync_agent::{Agent, AgentOptions};
-use noosync_core::Paths;
+use noosync_core::{AGENT_LOG, Paths};
 
 #[derive(Debug, Parser)]
 #[command(name = "noosyncd", version, about = "Noosync background agent")]
@@ -24,12 +24,15 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    noosync_core::logging::init("info");
     let args = Args::parse();
     let paths = match args.home {
         Some(h) => Paths::under(h),
         None => Paths::resolve()?,
     };
+    // Log to stderr and to a size-rotated file (10 MiB x 6) under the data dir.
+    if let Err(e) = noosync_core::logging::init_with_file("info", &paths.log_dir(), AGENT_LOG) {
+        tracing::warn!("log file unavailable, logging to stderr only: {e}");
+    }
     // A small runtime: the agent is I/O bound and should stay light when idle.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

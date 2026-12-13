@@ -71,6 +71,10 @@ pub enum Command {
         device_id: String,
         enabled: bool,
     },
+    SetAlias {
+        device_id: String,
+        alias: Option<String>,
+    },
     Ping(String),
     /// Turn one permission of a paired device on or off.
     SetCapability {
@@ -564,6 +568,9 @@ async fn run_command(
             client
                 .call(Request::SetAutoAccept { device_id, enabled })
                 .await?;
+        }
+        Command::SetAlias { device_id, alias } => {
+            client.call(Request::SetAlias { device_id, alias }).await?;
         }
         Command::Ping(device_id) => {
             if let ResponseData::Pong { rtt_ms } = client.call(Request::Ping { device_id }).await? {

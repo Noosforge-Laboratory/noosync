@@ -2,6 +2,7 @@
 name = "noosync-network"
 description = "Noosync QUIC transport with mutually authenticated TLS"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

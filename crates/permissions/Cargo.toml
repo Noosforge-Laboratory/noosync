@@ -2,6 +2,7 @@
 name = "noosync-permissions"
 description = "Noosync capability-based permissions and trusted-device registry"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

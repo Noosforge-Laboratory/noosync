@@ -1,5 +1,7 @@
-use noosync_core::Db;
+use std::sync::Arc;
+
 use noosync_core::util::now_unix;
+use noosync_core::{Db, Policy};
 use noosync_identity::DeviceId;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -9,7 +11,13 @@ use crate::{Capability, CapabilitySet, PermissionError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedDevice {
     pub id: DeviceId,
+    /// What the user sees: their alias for the device if they set one,
+    /// otherwise the name the device reports.
     pub name: String,
+    /// The name the device itself reports.
+    pub reported_name: String,
+    /// The user's local name for this device, if set.
+    pub alias: Option<String>,
     pub capabilities: CapabilitySet,
     /// Accept incoming transfers without prompting.
     pub auto_accept: bool,
@@ -25,6 +33,8 @@ pub enum Denied {
     NotPaired,
     #[error("device lacks the {0} capability")]
     MissingCapability(Capability),
+    #[error("this computer's policy does not allow that device")]
+    DeviceNotAllowed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +49,8 @@ pub struct AuditEvent {
 #[derive(Debug, Clone)]
 pub struct TrustStore {
     db: Db,
+    /// Organisation limits applied to everything read from the store.
+    policy: Arc<Policy>,
 }
 
 const SCHEMA: &str = "
@@ -50,6 +62,10 @@ CREATE TABLE IF NOT EXISTS trusted_devices (
     paired_at INTEGER NOT NULL,
     last_seen INTEGER,
     last_addr TEXT
+);
+CREATE TABLE IF NOT EXISTS device_aliases (
+    id TEXT PRIMARY KEY NOT NULL,
+    alias TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS own_devices (
     id TEXT PRIMARY KEY NOT NULL
@@ -68,12 +84,68 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 ";
 
-type Row = (String, String, u32, bool, i64, Option<i64>, Option<String>);
+type Row = (
+    String,
+    String,
+    u32,
+    bool,
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
 
 impl TrustStore {
     pub fn new(db: Db) -> Result<Self, PermissionError> {
         db.lock().execute_batch(SCHEMA)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            policy: Arc::default(),
+        })
+    }
+
+    /// The same store with an organisation policy applied: denied
+    /// capabilities disappear from every device, auto-accept and the
+    /// own-device mark are off when the policy says so, and devices outside
+    /// the allowed list are refused. The stored values are not changed.
+    pub fn with_policy(mut self, policy: Policy) -> Self {
+        self.policy = Arc::new(policy);
+        self
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    /// Capabilities the policy leaves available.
+    pub fn permitted_capabilities(&self) -> CapabilitySet {
+        Capability::ALL
+            .into_iter()
+            .filter(|c| !self.policy.denies(c.name()))
+            .collect()
+    }
+
+    fn effective(&self, mut d: TrustedDevice) -> TrustedDevice {
+        let allowed = self.permitted_capabilities();
+        d.capabilities = d
+            .capabilities
+            .iter()
+            .filter(|c| allowed.contains(*c))
+            .collect();
+        if self.policy.require_transfer_approval {
+            d.auto_accept = false;
+        }
+        d
+    }
+
+    fn check_device(&self, id: DeviceId) -> Result<(), PermissionError> {
+        if self.policy.device_allowed(&id.to_string()) {
+            Ok(())
+        } else {
+            Err(PermissionError::Policy(format!(
+                "device {id} is not on this computer's allowed list"
+            )))
+        }
     }
 
     fn from_row(r: Row) -> Result<TrustedDevice, PermissionError> {
@@ -82,7 +154,9 @@ impl TrustStore {
                 .map_err(|_| PermissionError::BadDeviceId(r.0.clone()))?;
         Ok(TrustedDevice {
             id,
-            name: r.1,
+            name: r.7.clone().unwrap_or_else(|| r.1.clone()),
+            reported_name: r.1,
+            alias: r.7,
             capabilities: CapabilitySet::from_bits(r.2),
             auto_accept: r.3,
             paired_at: r.4,
@@ -98,6 +172,7 @@ impl TrustStore {
         name: &str,
         capabilities: CapabilitySet,
     ) -> Result<(), PermissionError> {
+        self.check_device(id)?;
         let conn = self.db.lock();
         conn.execute(
             "INSERT INTO trusted_devices (id, name, capabilities, paired_at)
@@ -115,8 +190,10 @@ impl TrustStore {
             .db
             .lock()
             .query_row(
-                "SELECT id, name, capabilities, auto_accept, paired_at, last_seen, last_addr
-                 FROM trusted_devices WHERE id = ?1",
+                "SELECT t.id, t.name, t.capabilities, t.auto_accept, t.paired_at, t.last_seen,
+                        t.last_addr, a.alias
+                 FROM trusted_devices t LEFT JOIN device_aliases a ON a.id = t.id
+                 WHERE t.id = ?1",
                 params![id.to_string()],
                 |r| {
                     Ok((
@@ -127,22 +204,29 @@ impl TrustStore {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
-        row.map(Self::from_row).transpose()
+        Ok(row
+            .map(Self::from_row)
+            .transpose()?
+            .map(|d| self.effective(d)))
     }
 
+    /// Paired, and allowed by the policy.
     pub fn is_trusted(&self, id: DeviceId) -> Result<bool, PermissionError> {
-        Ok(self.get(id)?.is_some())
+        Ok(self.policy.device_allowed(&id.to_string()) && self.get(id)?.is_some())
     }
 
     pub fn list(&self) -> Result<Vec<TrustedDevice>, PermissionError> {
         let conn = self.db.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, name, capabilities, auto_accept, paired_at, last_seen, last_addr
-             FROM trusted_devices ORDER BY name",
+            "SELECT t.id, t.name, t.capabilities, t.auto_accept, t.paired_at, t.last_seen,
+                    t.last_addr, a.alias
+             FROM trusted_devices t LEFT JOIN device_aliases a ON a.id = t.id
+             ORDER BY COALESCE(a.alias, t.name)",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -154,12 +238,15 @@ impl TrustStore {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             })?
             .collect::<Result<Vec<Row>, _>>()?;
         drop(stmt);
         drop(conn);
-        rows.into_iter().map(Self::from_row).collect()
+        rows.into_iter()
+            .map(|r| Self::from_row(r).map(|d| self.effective(d)))
+            .collect()
     }
 
     /// Remove trust entirely. Returns whether the device was trusted.
@@ -172,6 +259,10 @@ impl TrustStore {
             )?;
             db.execute(
                 "DELETE FROM own_devices WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            db.execute(
+                "DELETE FROM device_aliases WHERE id = ?1",
                 params![id.to_string()],
             )?;
             db.execute(
@@ -202,6 +293,11 @@ impl TrustStore {
     }
 
     pub fn set_auto_accept(&self, id: DeviceId, auto: bool) -> Result<bool, PermissionError> {
+        if auto && self.policy.require_transfer_approval {
+            return Err(PermissionError::Policy(
+                "this computer's policy requires approving every incoming transfer".into(),
+            ));
+        }
         let n = self.db.lock().execute(
             "UPDATE trusted_devices SET auto_accept = ?2 WHERE id = ?1",
             params![id.to_string(), auto],
@@ -232,6 +328,9 @@ impl TrustStore {
 
     /// Whether the user marked this paired device as their own (no prompts).
     pub fn is_own(&self, id: DeviceId) -> Result<bool, PermissionError> {
+        if self.policy.forbid_own_device {
+            return Ok(false);
+        }
         Ok(self
             .db
             .lock()
@@ -252,10 +351,17 @@ impl TrustStore {
         if self.get(id)?.is_none() {
             return Ok(false);
         }
+        if own && self.policy.forbid_own_device {
+            return Err(PermissionError::Policy(
+                "this computer's policy does not allow marking devices as your own".into(),
+            ));
+        }
         if own {
             let caps: CapabilitySet = Self::OWN_DEVICE_CAPS.into_iter().collect();
             self.set_capabilities(id, caps)?;
-            self.set_auto_accept(id, true)?;
+            if !self.policy.require_transfer_approval {
+                self.set_auto_accept(id, true)?;
+            }
             self.db.lock().execute(
                 "INSERT OR IGNORE INTO own_devices (id) VALUES (?1)",
                 params![id.to_string()],
@@ -267,6 +373,28 @@ impl TrustStore {
             )?;
         }
         self.audit(Some(id), "own_device", &own.to_string())?;
+        Ok(true)
+    }
+
+    /// Give a paired device a local name (`None` or blank: use the name it
+    /// reports). Returns whether the device is paired.
+    pub fn set_alias(&self, id: DeviceId, alias: Option<&str>) -> Result<bool, PermissionError> {
+        if self.get(id)?.is_none() {
+            return Ok(false);
+        }
+        let alias = alias.map(str::trim).filter(|a| !a.is_empty());
+        match alias {
+            Some(a) => self.db.lock().execute(
+                "INSERT INTO device_aliases (id, alias) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET alias = excluded.alias",
+                params![id.to_string(), a],
+            )?,
+            None => self.db.lock().execute(
+                "DELETE FROM device_aliases WHERE id = ?1",
+                params![id.to_string()],
+            )?,
+        };
+        self.audit(Some(id), "alias", alias.unwrap_or(""))?;
         Ok(true)
     }
 
@@ -301,6 +429,9 @@ impl TrustStore {
         id: DeviceId,
         cap: Capability,
     ) -> Result<Result<TrustedDevice, Denied>, PermissionError> {
+        if !self.policy.device_allowed(&id.to_string()) {
+            return Ok(Err(Denied::DeviceNotAllowed));
+        }
         Ok(match self.get(id)? {
             None => Err(Denied::NotPaired),
             Some(d) if !d.capabilities.contains(cap) => Err(Denied::MissingCapability(cap)),
@@ -347,6 +478,90 @@ mod tests {
 
     fn store() -> TrustStore {
         TrustStore::new(Db::open_in_memory().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn policy_masks_capabilities_and_blocks_devices() {
+        let db = Db::open_in_memory().unwrap();
+        let plain = TrustStore::new(db.clone()).unwrap();
+        let a = DeviceId::from_bytes([7; 32]);
+        let b = DeviceId::from_bytes([8; 32]);
+        plain
+            .add_paired(a, "a", CapabilitySet::default_after_pairing())
+            .unwrap();
+        plain
+            .add_paired(b, "b", CapabilitySet::default_after_pairing())
+            .unwrap();
+        plain.set_own(a, true).unwrap();
+        assert!(plain.authorize(a, Capability::Remote).unwrap().is_ok());
+
+        let pol = Policy {
+            deny_capabilities: vec!["REMOTE".into(), "INPUT".into()],
+            allowed_devices: vec![a.to_string()],
+            require_transfer_approval: true,
+            forbid_own_device: true,
+            ..Policy::default()
+        };
+        let s = TrustStore::new(db).unwrap().with_policy(pol);
+        assert_eq!(
+            s.authorize(a, Capability::Remote).unwrap(),
+            Err(Denied::MissingCapability(Capability::Remote))
+        );
+        assert!(s.authorize(a, Capability::Screen).unwrap().is_ok());
+        assert_eq!(
+            s.authorize(b, Capability::Transfer).unwrap(),
+            Err(Denied::DeviceNotAllowed)
+        );
+        assert!(!s.is_trusted(b).unwrap());
+        let da = s.get(a).unwrap().unwrap();
+        assert!(!da.auto_accept);
+        assert!(!da.capabilities.contains(Capability::Input));
+        assert!(!s.is_own(a).unwrap());
+        assert!(matches!(
+            s.set_own(a, true),
+            Err(PermissionError::Policy(_))
+        ));
+        assert!(matches!(
+            s.set_auto_accept(a, true),
+            Err(PermissionError::Policy(_))
+        ));
+        let c = DeviceId::from_bytes([9; 32]);
+        assert!(matches!(
+            s.add_paired(c, "c", CapabilitySet::default_after_pairing()),
+            Err(PermissionError::Policy(_))
+        ));
+        // The stored grants are intact: without the policy they come back.
+        assert!(plain.authorize(a, Capability::Remote).unwrap().is_ok());
+        assert!(plain.is_own(a).unwrap());
+    }
+
+    #[test]
+    fn alias_replaces_the_shown_name_and_survives_repairing() {
+        let s = store();
+        let id = DeviceId::from_bytes([3; 32]);
+        assert!(!s.set_alias(id, Some("x")).unwrap(), "unpaired");
+        s.add_paired(id, "DESKTOP-8F2K", CapabilitySet::default_after_pairing())
+            .unwrap();
+        assert!(s.set_alias(id, Some("  Office PC ")).unwrap());
+        let d = s.get(id).unwrap().unwrap();
+        assert_eq!(
+            (d.name.as_str(), d.reported_name.as_str()),
+            ("Office PC", "DESKTOP-8F2K")
+        );
+        s.add_paired(id, "DESKTOP-NEW", CapabilitySet::default_after_pairing())
+            .unwrap();
+        assert_eq!(s.list().unwrap()[0].name, "Office PC");
+        s.set_alias(id, Some(" ")).unwrap();
+        assert_eq!(s.get(id).unwrap().unwrap().name, "DESKTOP-NEW");
+        s.set_alias(id, Some("A")).unwrap();
+        s.revoke(id).unwrap();
+        s.add_paired(id, "DESKTOP-NEW", CapabilitySet::default_after_pairing())
+            .unwrap();
+        assert_eq!(
+            s.get(id).unwrap().unwrap().alias,
+            None,
+            "revoke forgets the alias"
+        );
     }
 
     #[test]

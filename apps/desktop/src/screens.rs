@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, RichText};
 use noosync_core::util::format_bytes;
-use noosync_ipc::{DeviceEntry, PeerTarget, SettingsUpdate, TransferInfo};
+use noosync_ipc::{DeviceEntry, PeerTarget, PolicyInfo, SettingsUpdate, TransferInfo};
 
 use crate::app::UiState;
 use crate::backend::{Backend, Command, State};
@@ -10,6 +10,33 @@ use crate::components::{
     ago, card, empty_state, human_status, section_title, status_dot, transfer_status_color,
 };
 use crate::theme;
+
+fn policy_of(s: &State) -> Option<&PolicyInfo> {
+    s.status.as_ref().and_then(|st| st.policy.as_ref())
+}
+
+const LOCKED: &str = "Locked by your organisation's policy.";
+
+/// "Managed by your organisation" and the rules in force, when an
+/// administrator installed a policy file on this computer.
+fn policy_banner(ui: &mut egui::Ui, s: &State) {
+    let Some(p) = policy_of(s) else { return };
+    card(ui, |ui| {
+        let by = if p.organization.is_empty() {
+            "your organisation".to_string()
+        } else {
+            p.organization.clone()
+        };
+        ui.label(
+            RichText::new(format!("Managed by {by}"))
+                .strong()
+                .color(theme::WARN),
+        );
+        ui.label(RichText::new(p.rules.join(" · ")).small().weak())
+            .on_hover_text(format!("Policy file: {}", p.path.display()));
+    });
+    ui.add_space(8.0);
+}
 
 fn device_state(d: &DeviceEntry) -> (egui::Color32, &'static str) {
     match (d.trusted, d.connected, d.discovered) {
@@ -26,6 +53,7 @@ pub fn overview(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
         "Overview",
         "This device and what it is doing right now.",
     );
+    policy_banner(ui, s);
     if let Some(st) = &s.status {
         card(ui, |ui| {
             ui.label(RichText::new(&st.device_name).size(18.0).strong());
@@ -150,9 +178,10 @@ pub fn devices(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut U
                 .as_ref()
                 .map(|a| a.listening.iter().map(|l| l.device_id.clone()).collect())
                 .unwrap_or_default();
+            let policy = policy_of(s);
             for d in &s.devices {
                 let old_copy_of = older_copy_of(d, &s.devices);
-                device_card(ui, d, old_copy_of, backend, ui_state);
+                device_card(ui, d, old_copy_of, policy, backend, ui_state);
             }
         });
 }
@@ -181,11 +210,13 @@ fn device_card(
     ui: &mut egui::Ui,
     d: &DeviceEntry,
     old_copy_of: Option<&str>,
+    policy: Option<&PolicyInfo>,
     backend: &Backend,
     ui_state: &mut UiState,
 ) {
     let selected = ui_state.selected_device.as_deref() == Some(d.device_id.as_str());
-    let scope = ui.scope(|ui| device_card_body(ui, d, old_copy_of, backend, ui_state, selected));
+    let scope =
+        ui.scope(|ui| device_card_body(ui, d, old_copy_of, policy, backend, ui_state, selected));
     if d.trusted {
         let rect = scope.response.rect;
         ui_state
@@ -209,10 +240,13 @@ fn device_card_body(
     ui: &mut egui::Ui,
     d: &DeviceEntry,
     old_copy_of: Option<&str>,
+    policy: Option<&PolicyInfo>,
     backend: &Backend,
     ui_state: &mut UiState,
     selected: bool,
 ) {
+    let approval_locked = policy.is_some_and(|p| p.require_transfer_approval);
+    let own_locked = policy.is_some_and(|p| p.forbid_own_device);
     card(ui, |ui| {
         // Name and state on the left, "my device" switches on the right.
         ui.horizontal(|ui| {
@@ -236,8 +270,12 @@ fn device_card_body(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut auto = d.auto_accept;
                     if ui
-                        .checkbox(&mut auto, "Auto-accept files")
+                        .add_enabled(
+                            !approval_locked,
+                            egui::Checkbox::new(&mut auto, "Auto-accept files"),
+                        )
                         .on_hover_text("Accept files from this device without asking.")
+                        .on_disabled_hover_text(LOCKED)
                         .changed()
                     {
                         backend.send(Command::AutoAccept {
@@ -247,7 +285,8 @@ fn device_card_body(
                     }
                     let mut own = d.own_device;
                     if ui
-                        .checkbox(&mut own, "My device")
+                        .add_enabled(!own_locked, egui::Checkbox::new(&mut own, "My device"))
+                        .on_disabled_hover_text(LOCKED)
                         .on_hover_text(
                             "This is my own device: allow everything (mouse & keyboard, clipboard, \
                              files, screen, control, sound) and never ask.",
@@ -264,6 +303,12 @@ fn device_card_body(
         });
         // Identity, address and latency.
         let mut info = vec![d.device_id.chars().take(8).collect::<String>()];
+        if d.alias.is_some() {
+            // `name` shows the alias; say what the device calls itself.
+            if let Some(own) = d.reported_name.as_deref() {
+                info.push(format!("calls itself {own}"));
+            }
+        }
         if let Some(a) = d.addresses.first() {
             info.push(a.clone());
         }
@@ -306,6 +351,13 @@ fn device_card_body(
                     device_id: d.device_id.clone(),
                     folder: true,
                 });
+            }
+            if ui
+                .button("Rename…")
+                .on_hover_text("Give this device a name of your own, shown only on this computer.")
+                .clicked()
+            {
+                ui_state.alias_edit = Some((d.device_id.clone(), d.name.clone()));
             }
             if ui
                 .button("Send link…")
@@ -359,6 +411,44 @@ fn device_card_body(
                 backend.send(Command::Revoke(d.device_id.clone()));
             }
         });
+        if let Some((id, text)) = ui_state.alias_edit.as_mut()
+            && *id == d.device_id
+        {
+            let mut close = false;
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text(d.alias.as_ref().map_or(d.name.as_str(), |_| "name"))
+                        .desired_width(240.0),
+                );
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Save").clicked() || enter {
+                    backend.send(Command::SetAlias {
+                        device_id: d.device_id.clone(),
+                        alias: Some(text.trim().to_string()).filter(|t| !t.is_empty()),
+                    });
+                    close = true;
+                }
+                if d.alias.is_some()
+                    && ui
+                        .button("Use its own name")
+                        .on_hover_text("Forget the name given here.")
+                        .clicked()
+                {
+                    backend.send(Command::SetAlias {
+                        device_id: d.device_id.clone(),
+                        alias: None,
+                    });
+                    close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+            if close {
+                ui_state.alias_edit = None;
+            }
+        }
         if let Some((id, text)) = ui_state.link_edit.as_mut()
             && *id == d.device_id
         {
@@ -424,7 +514,8 @@ fn device_card_body(
                     "Let this device play what this computer plays (its speaker output).",
                 ),
             ] {
-                permission_toggle(ui, d, backend, cap, label, help);
+                let denied = policy.is_some_and(|p| p.deny_capabilities.iter().any(|c| c == cap));
+                permission_toggle(ui, d, backend, cap, label, help, denied);
             }
         });
     });
@@ -437,9 +528,15 @@ fn permission_toggle(
     cap: &str,
     label: &str,
     help: &str,
+    denied: bool,
 ) {
     let mut on = d.capabilities.iter().any(|c| c == cap);
-    if ui.checkbox(&mut on, label).on_hover_text(help).changed() {
+    if ui
+        .add_enabled(!denied, egui::Checkbox::new(&mut on, label))
+        .on_hover_text(help)
+        .on_disabled_hover_text(LOCKED)
+        .changed()
+    {
         backend.send(Command::SetCapability {
             device_id: d.device_id.clone(),
             capability: cap.to_string(),
@@ -454,6 +551,10 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
         "Workspace",
         "Mouse, keyboard and clipboard shared between your devices.",
     );
+    policy_banner(ui, s);
+    let kvm_locked = policy_of(s).is_some_and(|p| p.kvm_locked);
+    let clip_locked =
+        policy_of(s).is_some_and(|p| p.deny_capabilities.iter().any(|c| c == "CLIPBOARD"));
     let Some(k) = &s.kvm else {
         empty_state(ui, "Loading…", "");
         return;
@@ -483,7 +584,14 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
         ui.horizontal_wrapped(|ui| {
             let mut on = k.enabled;
             if ui
-                .checkbox(&mut on, RichText::new("Share mouse and keyboard").strong())
+                .add_enabled(
+                    !kvm_locked,
+                    egui::Checkbox::new(
+                        &mut on,
+                        RichText::new("Share mouse and keyboard").strong(),
+                    ),
+                )
+                .on_disabled_hover_text(LOCKED)
                 .changed()
             {
                 backend.send(Command::Kvm {
@@ -497,8 +605,12 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
             ui.add_space(12.0);
             let mut clip = k.clipboard;
             if ui
-                .checkbox(&mut clip, "Sync clipboard (text, pictures, files)")
+                .add_enabled(
+                    !clip_locked,
+                    egui::Checkbox::new(&mut clip, "Sync clipboard (text, pictures, files)"),
+                )
                 .on_hover_text("With devices that have the clipboard permission.")
+                .on_disabled_hover_text(LOCKED)
                 .changed()
             {
                 backend.send(Command::Kvm {
@@ -528,6 +640,11 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
                     .to_string(),
             ),
             "error" => (theme::ERR, "Stopped because of a problem.".to_string()),
+            _ if kvm_locked => (
+                egui::Color32::GRAY,
+                "Off: your organisation's policy does not allow sharing mouse and keyboard."
+                    .to_string(),
+            ),
             _ if k.neighbors.is_empty() => (
                 egui::Color32::GRAY,
                 "Off. Place a device next to this screen first.".to_string(),
@@ -1045,7 +1162,9 @@ pub fn security(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
 
 pub fn settings(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut UiState) {
     section_title(ui, "Settings", "");
+    policy_banner(ui, s);
     let Some(st) = &s.status else { return };
+    let policy = st.policy.as_ref();
     if ui_state.name_edit.is_none() {
         ui_state.name_edit = Some(st.device_name.clone());
         ui_state.rate_edit = (st.max_bytes_per_sec / 1024).to_string();
@@ -1067,8 +1186,10 @@ pub fn settings(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
                 );
             }
             let mut ask = r.ask;
+            let ask_locked = policy.is_some_and(|p| p.remote_ask_locked);
             if ui
-                .checkbox(&mut ask, "Ask me before every session")
+                .add_enabled(!ask_locked, egui::Checkbox::new(&mut ask, "Ask me before every session"))
+                .on_disabled_hover_text(LOCKED)
                 .on_hover_text("Recommended. Off: devices with the \"View my screen\" permission connect directly.")
                 .changed()
             {
@@ -1137,7 +1258,12 @@ pub fn settings(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
                 ui.label("Download folder");
                 ui.horizontal(|ui| {
                     ui.label(st.download_dir.display().to_string());
-                    if ui.button("Change…").clicked() {
+                    let locked = policy.is_some_and(|p| p.download_dir_locked);
+                    if ui
+                        .add_enabled(!locked, egui::Button::new("Change…"))
+                        .on_disabled_hover_text(LOCKED)
+                        .clicked()
+                    {
                         backend.send(Command::PickDownloadDir);
                     }
                 });
@@ -1229,6 +1355,8 @@ mod older_copy_tests {
             own_device: false,
             last_seen: None,
             rtt_ms: None,
+            alias: None,
+            reported_name: None,
         }
     }
 

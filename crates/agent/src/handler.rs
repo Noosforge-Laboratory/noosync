@@ -102,6 +102,17 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             inner.emit(Event::DevicesChanged);
             ResponseData::Done
         }
+        Request::SetAlias { device_id, alias } => {
+            let id = parse_id(&device_id)?;
+            let alias = alias
+                .filter(|a| !a.trim().is_empty())
+                .map(|a| crate::util::clean_name(&a));
+            if !inner.trust.set_alias(id, alias.as_deref())? {
+                return Err(AgentError::NotPaired(id.short()));
+            }
+            inner.emit(Event::DevicesChanged);
+            ResponseData::Done
+        }
         Request::SetCapabilities {
             device_id,
             capabilities,
@@ -194,6 +205,9 @@ pub async fn handle(inner: &Arc<Inner>, req: Request) -> Result<ResponseData, Ag
             max_fps,
             bitrate_kbps,
         } => {
+            if ask == Some(false) && inner.trust.policy().require_remote_approval {
+                return Err(policy_locked(inner, "remote sessions always ask"));
+            }
             {
                 let mut cfg = inner.config.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(a) = ask {
@@ -316,6 +330,17 @@ fn status(inner: &Inner) -> StatusInfo {
         max_file_size: cfg.transfer.max_file_size,
         max_transfer_size: cfg.transfer.max_transfer_size,
         blocked_extensions: cfg.transfer.blocked_extensions.clone(),
+        policy: inner.policy.as_ref().map(|p| noosync_ipc::api::PolicyInfo {
+            path: p.path.clone(),
+            organization: p.policy.organization.clone(),
+            rules: p.policy.summary(),
+            deny_capabilities: p.policy.deny_capabilities.clone(),
+            require_transfer_approval: p.policy.require_transfer_approval,
+            forbid_own_device: p.policy.forbid_own_device,
+            download_dir_locked: p.policy.download_dir.is_some(),
+            kvm_locked: p.policy.disable_kvm,
+            remote_ask_locked: p.policy.require_remote_approval,
+        }),
     }
 }
 
@@ -342,6 +367,8 @@ fn devices(inner: &Inner) -> Result<Vec<DeviceEntry>, AgentError> {
                 own_device: inner.trust.is_own(d.id).unwrap_or(false),
                 last_seen: d.last_seen,
                 rtt_ms: None,
+                reported_name: d.alias.is_some().then(|| d.reported_name.clone()),
+                alias: d.alias,
             },
         );
     }
@@ -370,6 +397,8 @@ fn devices(inner: &Inner) -> Result<Vec<DeviceEntry>, AgentError> {
             own_device: false,
             last_seen: None,
             rtt_ms: None,
+            alias: None,
+            reported_name: None,
         });
         e.discovered = true;
         e.addresses = addrs;
@@ -441,6 +470,13 @@ fn configure_kvm(
             .map_err(AgentError::Invalid)?;
     }
     let unplace = unplace.map(|d| parse_id(&d)).transpose()?;
+    let pol = inner.trust.policy();
+    if enabled == Some(true) && pol.disable_kvm {
+        return Err(policy_locked(inner, "keyboard and mouse sharing is off"));
+    }
+    if clipboard == Some(true) && pol.denies("CLIPBOARD") {
+        return Err(policy_locked(inner, "clipboard sync is off"));
+    }
     {
         let mut cfg = inner.config.write().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = enabled {
@@ -480,6 +516,17 @@ fn configure_kvm(
     Ok(())
 }
 
+/// Error for a setting the organisation policy does not let the user change.
+fn policy_locked(inner: &Inner, what: &str) -> AgentError {
+    let org = &inner.trust.policy().organization;
+    let by = if org.is_empty() {
+        "this computer's policy".to_string()
+    } else {
+        format!("the policy set by {org}")
+    };
+    AgentError::Invalid(format!("locked by {by}: {what}"))
+}
+
 fn update_settings(inner: &Arc<Inner>, s: SettingsUpdate) -> Result<(), AgentError> {
     let renamed;
     {
@@ -493,6 +540,9 @@ fn update_settings(inner: &Arc<Inner>, s: SettingsUpdate) -> Result<(), AgentErr
             cfg.device_name = n;
         }
         if let Some(d) = s.download_dir {
+            if inner.trust.policy().download_dir.is_some() {
+                return Err(policy_locked(inner, "the download folder is fixed"));
+            }
             if !d.is_absolute() {
                 return Err(AgentError::Invalid(
                     "download directory must be absolute".into(),

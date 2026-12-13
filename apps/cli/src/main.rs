@@ -1,5 +1,6 @@
 //! `noosync` — command-line client for the Noosync agent.
 
+mod diag;
 mod view;
 
 use std::io::{BufRead, Write};
@@ -9,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use noosync_core::Paths;
-use noosync_core::util::format_bytes;
+use noosync_core::util::{format_bytes, format_utc};
 use noosync_ipc::{
     Client, DeviceEntry, Event, PairPrompt, PeerTarget, Request, ResponseData, SettingsUpdate,
     TransferInfo,
@@ -124,6 +125,12 @@ enum Cmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Give a paired device a local name shown everywhere on this computer
+    /// (no name: go back to the name it reports).
+    Alias {
+        device: String,
+        name: Option<String>,
+    },
     /// Give a paired device a permission: input, clipboard, transfer,
     /// screen, remote. `input` lets it drive this mouse and keyboard (KVM);
     /// `screen` lets it view this screen; `remote` lets a viewer control it.
@@ -169,6 +176,22 @@ enum Cmd {
     Audit {
         #[arg(long, default_value_t = 30)]
         limit: u32,
+        /// Comma-separated values (time, device, event, detail) for export.
+        #[arg(long)]
+        csv: bool,
+    },
+    /// Show the organisation policy, or check a policy file before
+    /// deploying it (`noosync policy check policy.toml`).
+    Policy {
+        #[command(subcommand)]
+        action: Option<PolicyAction>,
+    },
+    /// Write a diagnostics report (versions, settings, devices, recent
+    /// audit events and log; no keys or file contents) to a text file.
+    Diag {
+        /// Folder for the report (default: the current folder).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Stream agent events.
     Watch,
@@ -179,6 +202,12 @@ enum Cmd {
     },
     /// Ask the agent to exit.
     Shutdown,
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicyAction {
+    /// Validate a policy file and print what it would enforce.
+    Check { file: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -221,11 +250,66 @@ async fn run(cli: Cli) -> Result<()> {
         Some(h) => Paths::under(h.clone()),
         None => Paths::resolve()?,
     };
+    // Commands that work without a running agent.
+    match &cli.cmd {
+        Cmd::Diag { out } => {
+            let path = diag::run(&paths, out.clone()).await?;
+            println!("Wrote {}", path.display());
+            println!("Look it over before sharing it: it lists device names and addresses.");
+            return Ok(());
+        }
+        Cmd::Policy {
+            action: Some(PolicyAction::Check { file }),
+        } => {
+            let p = noosync_core::Policy::load(file)?
+                .ok_or_else(|| anyhow!("{} does not exist", file.display()))?;
+            if cli.json {
+                return print_json(&p.policy);
+            }
+            println!("{} is valid.", file.display());
+            print_policy_rules(&p.policy.summary());
+            return Ok(());
+        }
+        Cmd::Policy { action: None } => {
+            if let Ok(client) = Client::connect(&paths).await {
+                let ResponseData::Status(s) = client.call(Request::Status).await? else {
+                    bail!("unexpected reply")
+                };
+                if cli.json {
+                    return print_json(&s.policy);
+                }
+                match s.policy {
+                    None => println!("No organisation policy ({}).", paths.policy_file.display()),
+                    Some(p) => {
+                        let org = if p.organization.is_empty() {
+                            "-"
+                        } else {
+                            &p.organization
+                        };
+                        println!("Policy   {} (by {org})", p.path.display());
+                        print_policy_rules(&p.rules);
+                    }
+                }
+                return Ok(());
+            }
+            // Agent not running: show what it would load.
+            match noosync_core::Policy::load(&paths.policy_file)? {
+                None => println!("No organisation policy ({}).", paths.policy_file.display()),
+                Some(p) => {
+                    println!("Policy   {} (agent not running)", p.path.display());
+                    print_policy_rules(&p.policy.summary());
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let client = Client::connect(&paths)
         .await
         .context("cannot reach the Noosync agent — is `noosyncd` running?")?;
     let json = cli.json;
     match cli.cmd {
+        Cmd::Diag { .. } | Cmd::Policy { .. } => unreachable!("handled above"),
         Cmd::Status => {
             let r = client.call(Request::Status).await?;
             if json {
@@ -256,6 +340,15 @@ async fn run(cli: Cli) -> Result<()> {
             }
             if !s.blocked_extensions.is_empty() {
                 println!("Blocked  .{}", s.blocked_extensions.join(", ."));
+            }
+            if let Some(p) = s.policy {
+                let org = if p.organization.is_empty() {
+                    "-"
+                } else {
+                    &p.organization
+                };
+                println!("Policy   {} (by {org})", p.path.display());
+                print_policy_rules(&p.rules);
             }
         }
         Cmd::Devices => {
@@ -555,6 +648,15 @@ async fn run(cli: Cli) -> Result<()> {
                 })
                 .await?;
         }
+        Cmd::Alias { device, name } => {
+            let d = resolve_device(&client, &device).await?;
+            client
+                .call(Request::SetAlias {
+                    device_id: d.device_id,
+                    alias: name,
+                })
+                .await?;
+        }
         Cmd::Allow {
             device,
             permissions,
@@ -698,7 +800,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             println!("{}: {rtt_ms:.2} ms", d.name);
         }
-        Cmd::Audit { limit } => {
+        Cmd::Audit { limit, csv } => {
             let r = client.call(Request::Audit { limit }).await?;
             if json {
                 return print_json(&r);
@@ -706,9 +808,28 @@ async fn run(cli: Cli) -> Result<()> {
             let ResponseData::Audit { events } = r else {
                 bail!("unexpected reply")
             };
+            if csv {
+                println!("time_utc,unix,device,event,detail");
+                for e in events.iter().rev() {
+                    println!(
+                        "{},{},{},{},{}",
+                        format_utc(e.ts),
+                        e.ts,
+                        csv_field(e.device.as_deref().unwrap_or("")),
+                        csv_field(&e.event),
+                        csv_field(&e.detail)
+                    );
+                }
+                return Ok(());
+            }
             for e in events {
                 let dev = e.device.as_deref().map_or("-", |d| &d[..8.min(d.len())]);
-                println!("{}  {dev:<8}  {:<22} {}", e.ts, e.event, e.detail);
+                println!(
+                    "{}  {dev:<8}  {:<22} {}",
+                    format_utc(e.ts),
+                    e.event,
+                    e.detail
+                );
             }
         }
         Cmd::Watch => {
@@ -744,6 +865,31 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_policy_rules(rules: &[String]) {
+    if rules.is_empty() {
+        println!("         (no rules)");
+    }
+    for r in rules {
+        println!("         - {r}");
+    }
+}
+
+/// One CSV field: quoted when it holds a separator, quote or line break.
+/// A leading `=`, `+`, `-` or `@` is prefixed with `'` so a spreadsheet does
+/// not evaluate a device name as a formula.
+fn csv_field(v: &str) -> String {
+    let v = if v.starts_with(['=', '+', '-', '@']) {
+        format!("'{v}")
+    } else {
+        v.to_owned()
+    };
+    if v.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v
+    }
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
@@ -1240,5 +1386,19 @@ fn print_transfer(t: &TransferInfo) {
     );
     if let Some(e) = &t.error {
         println!("          {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csv_field;
+
+    #[test]
+    fn csv_fields_are_quoted_and_formula_safe() {
+        assert_eq!(csv_field("paired"), "paired");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("=HYPERLINK(1)"), "'=HYPERLINK(1)");
+        assert_eq!(csv_field("-1,2"), "\"'-1,2\"");
     }
 }

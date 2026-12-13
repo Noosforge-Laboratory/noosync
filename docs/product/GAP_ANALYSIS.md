@@ -1,112 +1,166 @@
 # Gap analysis: PRD v0.1.0 vs. current implementation
 
-Snapshot of 12 December 2026 (branch `feat/foundation`). Status:
-**Done** = implemented and exercised by a test or a recorded manual run ·
-**Partial** · **Missing** · **Conflict** = the PRD and the implementation
-disagree and a decision is needed.
+Snapshot of **13 December 2026**, branch `feat/foundation`. The previous
+snapshot (12 December) is in git history.
 
-## Decisions that conflict with the PRD
+Status values:
 
-| Topic | PRD | Implementation | Status |
-|---|---|---|---|
-| Name | "Nexus" (provisional) | Noosync | Resolved 2026-12-12: keep **Noosync** |
-| Desktop framework | Tauri 2 + React + TypeScript + Tailwind | egui/eframe (pure Rust, no JS), per the original project brief | Resolved 2026-12-12: keep **egui** (TD-12) |
-| License | open (Apache-2.0 / MIT / MPL / GPL) | MIT OR Apache-2.0 (chosen earlier) | Resolved; dependency license audit still to do |
-| Crate names | `nexus-*`, `nexus-daemon` | `noosync-*`, daemon = `noosync-agent` (`noosyncd`) | Naming only |
-| Repo layout | `platform/`, `plugins/`, `tests/{integration,…}` | per-crate `tests/`; no platform/plugin code exists yet | Add directories when there is real code in them |
+- **Done**: implemented and exercised, either by an automated test or by a
+  recorded run on the real machines (Ubuntu GNOME 50 Wayland laptop ↔
+  Windows 11 PC; see [RESULTS.md](../performance/RESULTS.md)).
+- **Partial**
+- **Missing**
+- **Untested**: written, but not yet exercised.
+
+## Decisions that differ from the PRD (resolved)
+
+| Topic | PRD | Implementation |
+|---|---|---|
+| Name | "Nexus" | Noosync (decided 2026-12-12) |
+| Desktop framework | Tauri 2 + React | egui/eframe, pure Rust (TD-12) |
+| License | open | MIT OR Apache-2.0; dependency licences checked by `cargo deny` (`deny.toml`) |
+| Crate names | `nexus-*` | `noosync-*`, daemon `noosyncd` |
 
 ## 5.1 Device management
+
 | Requirement | Status | Evidence / gap |
 |---|---|---|
-| LAN discovery | Done | mDNS; 0.8 s on one host, 1.7 s across a Docker bridge |
-| Manual IP pairing | Done | `noosync pair host:port`, Devices page |
-| Online/offline status | Done | discovered/connected/last seen |
-| OS and capability identification | Partial | OS and version advertised; feature capabilities not advertised yet |
-| Friendly device names | Partial | own name editable; no local alias for peers |
-| Trusted devices, revoke | Done | e2e `unpaired_and_revoked_devices_are_refused` |
+| LAN discovery | Done | mDNS; 0.8 s on one host, 1.7 s across Docker |
+| Manual IP pairing | Done | `noosync pair host:port`, Devices page; also over Tailscale |
+| Online/offline status | Done | connected / online / offline + last seen; stale old copies flagged |
+| OS and capability identification | Partial | OS and version shown; feature capabilities not advertised to peers |
+| Friendly device names | Done | own name, and a local alias for each peer (`noosync alias`, "Rename…" in the app); unit test `alias_replaces_the_shown_name_and_survives_repairing` |
+| Trusted devices, revoke | Done | e2e tests |
 | Workspace profiles | Missing | |
 
-## 5.2 Display management · 5.3 Input sharing · 5.4 Clipboard · 5.6 Remote desktop
-All **Missing**. The capability bits (`INPUT`, `CLIPBOARD`, `SCREEN`,
-`REMOTE`) and the permission check exist, but no feature uses them.
-Phase 0 spikes ran on GNOME 50 Wayland (12 Dec 2026): display enumeration,
-pointer injection, pointer capture and two-way clipboard are feasible via
-portals; keyboard not yet verified; Windows not run. See
-[PHASE0_FEASIBILITY.md](../platform/PHASE0_FEASIBILITY.md).
+## 5.2 Display management
 
-## 5.5 File transfer
 | Requirement | Status | Evidence / gap |
 |---|---|---|
-| Drag and drop | Partial | PRD item 1 done: drop onto a paired device's card (highlighted while hovering) or onto the window for the selected device — implemented, **not yet exercised with a real mouse drag**; PRD item 2 (cross-desktop drag) missing |
-| Recursive folders | Done | e2e + Docker (202 files, empty dirs) |
-| Copy/paste files between devices | Missing | depends on clipboard |
-| Transfer queue | Done | `max_active_transfers` (default 3), FIFO (fair semaphore), status `queued`; e2e `outgoing_transfers_queue_beyond_the_limit`. No manual reordering/priority |
-| Progress and throughput | Done | live rate + ETA in UI and CLI |
-| Pause/resume, automatic retry | Done | e2e `pause_resume_and_cancel`, backoff retry |
-| Integrity verification | Done | BLAKE3 per file; corruption unit test |
-| Conflict resolution | Partial | automatic ` (n)` rename, never overwrite; no user choice (skip/replace) |
-| Configurable download dir | Done | Settings / `noosync set download-dir` |
-| History | Done | SQLite, Transfers page |
-| Large files | Done | 2 GiB in Docker test, killed sender mid-way, resumed, sha256 matched |
-| Structure and metadata | Partial | structure + mtime; no permissions/xattrs (deliberate: no exec bits) |
+| Detect displays on each computer | Done | both laptop monitors and the PC's monitor reported |
+| Dimensions and positions | Done | layout editor shows real sizes |
+| Visual layout editor, drag to arrange | Done | Workspace page; devices on any edge, part of an edge |
+| Several computers and monitors | Done | several devices on one edge; e2e `two_devices_can_drive_one_from_both_sides` |
+| Save/restore, per-environment configurations | Partial | layout saved in `config.toml`; no named profiles |
 
-## 5.7 Customization and automation
-Per-device permissions: backend API exists (`SetCapabilities`), **no UI**.
-Theme: done. CLI: done. Shortcuts: only Ctrl+1–5 navigation. Profiles,
-automation hooks, plugin API: missing.
+## 5.3 Input sharing
 
-## 12 Security
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Share keyboard and mouse | Done | both directions between the real machines; input RTT p50 3.0 ms |
+| Move between configured screens | Done | edge zones, return edge |
+| Switch by keyboard shortcut | Missing | |
+| Configurable boundaries | Done | zone per edge (start..end) |
+| Keyboard mapping | Partial | key codes translated Windows ↔ Linux; no user remapping |
+| Prevent input leakage | Done | keys released per session (`PressedTracker`); a device without `INPUT` cannot drive |
+| Pause/disable | Done | Workspace toggle, `noosync kvm off`; can be locked by policy |
+
+## 5.4 Universal clipboard
+
 | Requirement | Status |
 |---|---|
-| Device identity, encrypted + authenticated sessions | Done |
-| Short pairing code / shared authentication value | Done (SAS from TLS exporter) |
-| QR-code pairing | Missing |
-| Independent permissions; transfer ≠ remote control | Done (pairing grants `TRANSFER` only) |
-| Path validation, traversal, symlinks, never execute, approval by default | Done |
-| File-type policy | Done — refused extensions, checked before the prompt; e2e `receive_policy_refuses_before_prompting` |
-| Configurable file-size limits | Done — per-file and per-transfer limits (CLI `set max-file-size`, Settings page) |
-| Threat model | Done for the current scope (docs/security/THREAT_MODEL.md) |
+| Plain text | Done (Vietnamese text tested both ways) |
+| Images | Done (picture + text) |
+| File clipboard | Done (copy in Explorer/Nautilus, paste on the other side; a scripted test passed) |
+| Feedback-loop prevention | Done (content hash) |
+| Configurable rules, per-device disable | Done (`CLIPBOARD` per device; size limits; policy can deny it) |
 
-## 15 Performance targets (measured, Linux only)
-| Target | Measured | Status |
+## 5.5 File transfer
+
+| Requirement | Status | Evidence / gap |
 |---|---|---|
-| Discovery < 5 s | 0.8 s (same host), 1.7 s (Docker bridge) | Met |
-| Pairing < 60 s | 0.15 s protocol time, excluding human confirmation | Met |
-| Throughput ≥ 70 % of network baseline | loopback: median 77 % of a raw-QUIC baseline with the same transport (3 trials, 70–88 %) | Met on loopback; physical LAN not measured |
-| Resume of large transfers | Done (Docker test) | Met |
-| 100 % integrity verification | every file verified | Met |
-| Input latency P95 < 25 ms | no input feature | N/A |
-| Idle memory core + GUI < 150 MB | agent 11 MiB + desktop 70 MiB = 81 MiB | Met |
-| Idle CPU < 2 % | agent 0.03–0.07 %, desktop 0.00 % | Met |
+| Drag and drop onto a device | Done | device card and dock |
+| Drag across desktops | Partial | Explorer → laptop across the edge was tested with a scripted mouse; laptop → PC goes through the dock (GNOME Wayland does not expose an in-progress drag) |
+| Folders, queue, progress, pause/resume, retry, BLAKE3, history, large files | Done | e2e + Docker (2 GiB with SIGKILL and resume) |
+| Copy/paste files | Done | see 5.4 |
+| Conflict resolution | Partial | automatic ` (n)` rename, never overwrite; no skip/replace choice |
+| Metadata | Partial | structure + mtime; never exec bits (deliberate) |
+
+## 5.6 Remote desktop
+
+| Requirement | Status |
+|---|---|
+| View, control, several monitors | Done (PC ↔ laptop, both monitors composed) |
+| Hardware-accelerated encoding | Partial: DXGI capture on Windows; H.264 with OpenH264 in software |
+| Adaptive resolution/bitrate | Partial: caps set by the user; no automatic adaptation |
+| Connection quality | Done: fps, latency and bitrate in the viewer |
+| Direct P2P | Done on LAN and VPN |
+| Relay | Missing |
+| Secure sessions | Done: `SCREEN`/`REMOTE` permissions, ask by default, audit |
+
+## 5.7 Customization and automation
+
+| Requirement | Status |
+|---|---|
+| Per-device permissions (UI + CLI) | Done |
+| Theme | Done |
+| CLI | Done |
+| Configurable device behaviour | Done (own-device mark, auto-accept, link auto-open) |
+| Profiles, custom shortcuts, automation hooks, plugin API | Missing |
+
+## 12 Security
+
+| Requirement | Status |
+|---|---|
+| Identity, encrypted + authenticated sessions | Done |
+| Short code, shared authentication value | Done |
+| QR-code pairing | Missing |
+| Independent permissions; transfer ≠ control | Done |
+| Path validation, never execute, approval by default | Done |
+| File-type policy, size limits | Done |
+| **Organisation policy** (admin-only file: deny capabilities, allowed devices, forced approval, locked settings) | Done: e2e `organisation_policy_is_enforced`, unit tests; [ENTERPRISE.md](../admin/ENTERPRISE.md) |
+| **Audit export** | Done: `noosync audit --csv` (formula-safe), UTC times |
+| Threat model | Done for transfer scope; policy and remote need a review pass |
+
+## Operations (added for organisations)
+
+| Item | Status |
+|---|---|
+| Size-rotated log file (10 MiB × 6, owner-only) | Done (unit tests; seen working with a scratch agent) |
+| No unbounded log on Windows | Done in code (stderr skipped when redirected); **untested** on the PC until the next install |
+| Diagnostics report `noosync diag` (no keys, no file contents) | Done (run with a scratch agent; token not in the report) |
+| Sleep/wake and network-change recovery | Done in code with unit tests; **untested** with a real sleep |
+| CI (fmt, clippy, tests, Windows cross build, Windows unit tests, cargo-deny) | Written; **untested**: the workflow has not run on GitHub |
+| Dependency licences and advisories | Done: `cargo deny check` passes (time and zbus_xml updated for 3 advisories) |
+| Signed installers, MSI/ADMX, central management, auto-update | Missing |
+
+## 15 Performance targets
+
+See [RESULTS.md](../performance/RESULTS.md). All transfer, discovery,
+pairing, memory and CPU targets were met on Linux. On the real LAN, the
+transfer with BBR reached 11.7 MiB/s against an `scp` baseline of
+10.1 MiB/s.
+
+Input latency P95 < 25 ms: network RTT p95 5.3 ms. End-to-end pointer
+latency on screen has not been measured.
 
 ## 16 Reliability tests
+
 | Case | Status |
 |---|---|
-| Disconnect during transfer, application restart | Done (e2e restart, Docker SIGKILL) |
-| Network interruption (packet loss, link down) | Partial — process kill only, no link-level fault injection |
-| Sleep/wake | Missing |
-| Duplicate discovery | Partial — dedup by device ID, no dedicated test |
-| Invalid pairing request | Partial — rate limit and stranger refusal tested; malformed-message fuzzing not done |
-| Corrupted chunks | Done (unit) |
-| Disk-space exhaustion | Partial — pre-check tested; ENOSPC mid-transfer not tested |
-| Filename collisions | Done |
-| Revocation during an active session | Done — e2e `revocation_stops_a_running_transfer` |
+| Disconnect during transfer, restart | Done |
+| Network interruption | Partial: process kill and reconnect; the network-change handler is untested on hardware |
+| Sleep/wake | Partial: detection and recovery written with unit tests; no real sleep run |
+| Duplicate discovery | Partial: dedup by ID; stale copies flagged in the UI |
+| Invalid pairing | Partial: rate limit, stranger refusal, policy refusal tested; no fuzzing |
+| Corrupted chunks, collisions, revocation during a session | Done |
+| Disk full mid-transfer | Partial: pre-check only |
 
 ## 17 Testing matrix
-Only Ubuntu GNOME Wayland ↔ Ubuntu (same host and Docker containers) has
-been run. **Both P0 rows (Ubuntu ↔ Windows 11) are untested.**
 
-## 21 Documentation
-Present: README, CONTRIBUTING, SECURITY, ARCHITECTURE, PROTOCOL,
-DEVELOPMENT, INSTALLATION, PLATFORM_COMPATIBILITY (= PLATFORM_SUPPORT).
-Added: CODE_OF_CONDUCT.md, docs/TROUBLESHOOTING.md. All required documents now exist.
-
-## Plan agreed on 2026-12-12
-1. Close the file-transfer gaps above (release 0.2.0 scope).
-2. Then Phase 0 feasibility spikes: Wayland input capture/injection via
-   portals + libei, clipboard, display enumeration; feasibility report.
+| Pair | Status |
+|---|---|
+| Ubuntu GNOME Wayland ↔ Windows 11 (P0, both directions) | Done for pairing, transfer, clipboard, KVM, remote view, drag/dock |
+| Ubuntu X11 ↔ Windows 11 (P1) | Not run |
+| Ubuntu ↔ Ubuntu (P1) | Same host and Docker only |
+| Windows ↔ Windows (P1) | Not run |
+| macOS (P2) | No macOS code |
 
 ## 22 Release mapping
-The current code covers PRD releases **0.1.0** (discovery + pairing) and
-most of **0.2.0** (file transfer), apart from the gaps marked above and
-Windows validation.
+
+The code covers PRD releases 0.1 to 0.6 (discovery, transfer, layout,
+KVM, clipboard, remote desktop prototype), except the items marked
+Missing above. 1.0 ("stable integrated platform") still needs the
+untested rows above to be run, workspace profiles, keyboard-shortcut
+switching, signed installers and a security review of the remote and
+policy code.

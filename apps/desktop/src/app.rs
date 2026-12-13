@@ -48,6 +48,8 @@ pub struct UiState {
     pub layout_drag: Option<crate::layout_editor::LayoutDrag>,
     /// "Send link" box: device id and the text typed so far.
     pub link_edit: Option<(String, String)>,
+    /// "Rename" box: device id and the name typed so far.
+    pub alias_edit: Option<(String, String)>,
     /// Devices whose sound plays here (for the device cards).
     pub audio_listening: Vec<String>,
 }

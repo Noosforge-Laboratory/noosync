@@ -2,6 +2,7 @@
 name = "noosync-agent"
 description = "Noosync background agent"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

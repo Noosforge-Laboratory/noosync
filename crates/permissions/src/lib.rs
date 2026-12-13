@@ -17,4 +17,6 @@ pub enum PermissionError {
     Db(#[from] rusqlite::Error),
     #[error("stored device ID is invalid: {0}")]
     BadDeviceId(String),
+    #[error("{0}")]
+    Policy(String),
 }

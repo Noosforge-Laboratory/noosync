@@ -21,6 +21,8 @@ pub struct Paths {
     pub runtime_dir: PathBuf,
     /// Default destination for received files.
     pub default_download_dir: PathBuf,
+    /// Organisation policy (read-only for users), see [`crate::Policy`].
+    pub policy_file: PathBuf,
 }
 
 impl Paths {
@@ -45,6 +47,7 @@ impl Paths {
             data_dir: dirs.data_local_dir().to_path_buf(),
             runtime_dir,
             default_download_dir: download_base.join("Noosync"),
+            policy_file: crate::Policy::system_path(),
         })
     }
 
@@ -55,6 +58,7 @@ impl Paths {
             data_dir: root.join("data"),
             runtime_dir: root.join("run"),
             default_download_dir: root.join("downloads"),
+            policy_file: root.join("policy.toml"),
         }
     }
 
@@ -64,6 +68,11 @@ impl Paths {
 
     pub fn identity_dir(&self) -> PathBuf {
         self.config_dir.join("identity")
+    }
+
+    /// Rotated log files of the agent.
+    pub fn log_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
     }
 
     pub fn database_file(&self) -> PathBuf {

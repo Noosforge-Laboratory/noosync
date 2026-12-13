@@ -14,6 +14,7 @@ mod error;
 mod handler;
 mod kvm;
 mod links;
+mod netwatch;
 mod pairing;
 mod progress;
 mod remote;
@@ -99,7 +100,10 @@ impl std::fmt::Debug for Agent {
 
 pub(crate) struct Inner {
     pub paths: Paths,
+    /// The user's settings as stored; read them through [`Inner::cfg`],
+    /// which applies the organisation policy.
     pub config: RwLock<Config>,
+    pub policy: Option<noosync_core::LoadedPolicy>,
     pub device_id: DeviceId,
     pub endpoint: Endpoint,
     pub trust: TrustStore,
@@ -137,7 +141,22 @@ impl Agent {
         }
         let identity = Identity::load_or_generate(&paths.identity_dir())?;
         let db = Db::open(&paths.database_file())?;
-        let trust = TrustStore::new(db.clone())?;
+        // An unreadable policy stops the agent: running unrestricted when an
+        // administrator meant to restrict it would be worse than not running.
+        let policy = noosync_core::Policy::load(&paths.policy_file)?;
+        if let Some(p) = &policy {
+            tracing::info!(
+                path = %p.path.display(),
+                rules = %p.policy.summary().join("; "),
+                "organisation policy in force"
+            );
+        }
+        let trust = TrustStore::new(db.clone())?.with_policy(
+            policy
+                .as_ref()
+                .map(|p| p.policy.clone())
+                .unwrap_or_default(),
+        );
         let transfers = TransferStore::new(db)?;
         let endpoint = Endpoint::bind(&identity, config.listen_port, &opts.transport)?;
         let (events, _) = broadcast::channel(1024);
@@ -153,6 +172,7 @@ impl Agent {
         let inner = Arc::new(Inner {
             paths,
             config: RwLock::new(config),
+            policy,
             device_id: identity.device_id(),
             endpoint,
             trust,
@@ -180,6 +200,7 @@ impl Agent {
         );
         tokio::spawn(connections::accept_loop(agent.inner.clone()));
         tokio::spawn(progress::reporter(agent.inner.clone()));
+        tokio::spawn(netwatch::run(agent.inner.clone()));
         if agent.inner.cfg().discovery_enabled {
             agent.inner.start_discovery()?;
         }
@@ -295,11 +316,18 @@ impl Agent {
 }
 
 impl Inner {
+    /// The effective configuration: the user's settings with the
+    /// organisation policy applied.
     pub fn cfg(&self) -> Config {
-        self.config
+        let cfg = self
+            .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        match &self.policy {
+            Some(p) => p.policy.apply(cfg),
+            None => cfg,
+        }
     }
 
     pub fn emit(&self, event: Event) {

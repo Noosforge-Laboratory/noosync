@@ -234,6 +234,12 @@ async fn negotiate(
 /// Initiator side. Returns as soon as the code is known; completes in the background.
 pub async fn initiate(inner: &Arc<Inner>, conn: PeerConnection) -> Result<PairPrompt, AgentError> {
     let peer = conn.peer_id();
+    if !inner.trust.policy().device_allowed(&peer.to_string()) {
+        return Err(AgentError::Invalid(format!(
+            "this computer's policy does not allow pairing with {}",
+            peer.short()
+        )));
+    }
     let nonce = noosync_core::util::random_bytes::<16>()?;
     let code = conn.pairing_code(&nonce)?;
     let (mut send, recv) = conn.open_bi().await?;
@@ -295,6 +301,21 @@ pub async fn respond(
         write_envelope(
             &mut send,
             &pb::Envelope::error(pb::ErrorCode::BadRequest, "pairing nonce missing"),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    if !inner.trust.policy().device_allowed(&peer.to_string()) {
+        inner
+            .trust
+            .audit(Some(peer), "pairing_refused_by_policy", "")?;
+        write_envelope(
+            &mut send,
+            &pb::Envelope::error(
+                pb::ErrorCode::Policy,
+                "this device is not on the other computer's allowed list",
+            ),
         )
         .await?;
         let _ = send.finish();

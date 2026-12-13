@@ -2,6 +2,7 @@
 name = "noosync-identity"
 description = "Noosync device identity: keys, certificates and device IDs"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

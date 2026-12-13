@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod logging;
 pub mod paths;
+pub mod policy;
 pub mod util;
 
 pub use config::{
@@ -14,9 +15,13 @@ pub use config::{
 };
 pub use db::Db;
 pub use paths::Paths;
+pub use policy::{LoadedPolicy, Policy};
 
 /// Product version reported to peers and local clients.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// File name of the agent's log inside [`Paths::log_dir`].
+pub const AGENT_LOG: &str = "noosyncd.log";
 
 /// Errors produced by the core crate.
 #[derive(Debug, thiserror::Error)]

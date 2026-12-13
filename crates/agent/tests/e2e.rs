@@ -749,3 +749,125 @@ async fn outgoing_transfers_queue_beyond_the_limit() {
         );
     }
 }
+
+/// An administrator's policy file: denied capabilities never work even when
+/// granted, the own-device mark and auto-accept are refused, locked settings
+/// cannot be changed, and a device outside the allowed list cannot pair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn organisation_policy_is_enforced() {
+    let (da, db, dc) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let a = start(da.path(), 0).await;
+    let c = start(dc.path(), 0).await;
+    // B only allows A.
+    std::fs::write(
+        db.path().join("policy.toml"),
+        format!(
+            "organization = \"IT\"\n\
+             deny_capabilities = [\"REMOTE\", \"INPUT\"]\n\
+             allowed_devices = [\"{}\"]\n\
+             require_transfer_approval = true\n\
+             forbid_own_device = true\n\
+             disable_kvm = true\n\
+             download_dir = \"{}\"\n",
+            a.id(),
+            db.path().join("fixed").display()
+        ),
+    )
+    .unwrap();
+    let b = start(db.path(), 0).await;
+
+    let ResponseData::Status(st) = b.req(Request::Status).await else {
+        panic!()
+    };
+    let pol = st.policy.expect("policy reported");
+    assert_eq!(pol.organization, "IT");
+    assert!(pol.kvm_locked && pol.forbid_own_device);
+    assert_eq!(st.download_dir, db.path().join("fixed"));
+
+    // C is not on the list: pairing is refused before any prompt.
+    let r = c
+        .agent
+        .request(Request::Pair {
+            target: PeerTarget::Address { addr: b.addr() },
+        })
+        .await;
+    if let Ok(ResponseData::PairStarted(_)) = r {
+        let mut ec = c.agent.subscribe();
+        let fin = next_event(&mut ec, |e| matches!(e, Event::PairFinished { .. })).await;
+        assert!(
+            matches!(fin, Event::PairFinished { success: false, .. }),
+            "{fin:?}"
+        );
+    }
+    assert!(!b.trusted(&c).await);
+
+    // A may pair; its denied capabilities are masked.
+    assert!(pair(&a, &b, true).await);
+    let all = [
+        "INPUT",
+        "CLIPBOARD",
+        "TRANSFER",
+        "SCREEN",
+        "REMOTE",
+        "AUDIO",
+    ];
+    b.req(Request::SetCapabilities {
+        device_id: a.id(),
+        capabilities: all.iter().map(|s| s.to_string()).collect(),
+    })
+    .await;
+    let ResponseData::Devices { devices } = b.req(Request::ListDevices).await else {
+        panic!()
+    };
+    let ea = devices.iter().find(|d| d.device_id == a.id()).unwrap();
+    assert!(ea.capabilities.iter().any(|c| c == "SCREEN"));
+    assert!(
+        !ea.capabilities
+            .iter()
+            .any(|c| c == "REMOTE" || c == "INPUT")
+    );
+
+    for r in [
+        Request::SetOwnDevice {
+            device_id: a.id(),
+            enabled: true,
+        },
+        Request::SetAutoAccept {
+            device_id: a.id(),
+            enabled: true,
+        },
+        Request::UpdateSettings {
+            settings: SettingsUpdate {
+                download_dir: Some(db.path().join("elsewhere")),
+                ..SettingsUpdate::default()
+            },
+        },
+        Request::KvmConfigure {
+            enabled: Some(true),
+            clipboard: None,
+            place: None,
+            unplace: None,
+            pointer: None,
+        },
+    ] {
+        let e = b.agent.request(r.clone()).await;
+        assert!(e.is_err(), "{r:?} should be refused, got {e:?}");
+    }
+    let ResponseData::Status(st) = b.req(Request::Status).await else {
+        panic!()
+    };
+    assert_eq!(st.download_dir, db.path().join("fixed"));
+
+    // A broken policy file stops the agent instead of running unrestricted.
+    b.agent.shutdown().await;
+    std::fs::write(db.path().join("policy.toml"), "disable_kvmm = true\n").unwrap();
+    let paths = Paths::under(db.path().to_path_buf());
+    let mut opts = AgentOptions::new(paths);
+    opts.port = Some(0);
+    opts.discovery = Some(false);
+    assert!(Agent::start(opts).await.is_err());
+}

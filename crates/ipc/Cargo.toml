@@ -2,6 +2,7 @@
 name = "noosync-ipc"
 description = "Noosync local authenticated IPC between agent, desktop and CLI"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

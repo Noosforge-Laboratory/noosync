@@ -1,0 +1,115 @@
+# Continuous integration: formatting, lints, tests on Linux, Windows cross
+# build and lints, native Windows tests of the platform-independent crates,
+# and the dependency licence/advisory check.
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  linux:
+    name: Linux (fmt, clippy, tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake nasm pkg-config libclang-dev \
+            libpipewire-0.3-dev libspa-0.2-dev libasound2-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+
+  windows-cross:
+    name: Windows (cross build + clippy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 cmake nasm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++
+          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
+          CXXSTDLIB_x86_64_pc_windows_gnu: ""
+        run: >
+          cargo clippy --locked --target x86_64-pc-windows-gnu
+          -p noosync-agent -p noosync-cli -p noosync-desktop
+          -p noosync-input -p noosync-ipc -p noosync-screen -p noosync-audio
+      - name: Release build
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++
+          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
+          CXXSTDLIB_x86_64_pc_windows_gnu: ""
+        run: >
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+          -p noosync-agent -p noosync-cli -p noosync-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: noosync-windows-x86_64
+          path: |
+            target/x86_64-pc-windows-gnu/release/noosyncd.exe
+            target/x86_64-pc-windows-gnu/release/noosync.exe
+            target/x86_64-pc-windows-gnu/release/noosync-desktop.exe
+            scripts/install-windows.ps1
+          retention-days: 14
+
+  windows-tests:
+    name: Windows (native unit tests)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Crates without native media libraries: configuration, policy,
+      # identity, protocol, permissions, transfer engine and the local API
+      # (named pipe with its security descriptor).
+      - run: >
+          cargo test --locked
+          -p noosync-core -p noosync-identity -p noosync-protocol
+          -p noosync-permissions -p noosync-transfer -p noosync-ipc
+
+  dependencies:
+    name: Dependency licences and advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources advisories

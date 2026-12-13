@@ -2,6 +2,7 @@
 name = "noosync-core"
 description = "Noosync shared configuration, paths, database and logging"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

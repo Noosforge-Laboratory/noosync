@@ -2,6 +2,7 @@
 name = "noosync-screen"
 description = "Screen capture, colour conversion and video coding for Noosync remote desktop"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

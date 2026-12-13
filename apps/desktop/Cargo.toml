@@ -2,6 +2,7 @@
 name = "noosync-desktop"
 description = "Noosync native desktop application"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
