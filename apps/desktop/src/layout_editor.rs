@@ -163,15 +163,16 @@ pub fn layout_editor(
         })
         .collect();
 
-    // World area: local desktop, every placed device, and room for a device
-    // as large as the desktop on each side so there is always space to drop.
-    let margin = b.width().max(b.height()) * 0.75;
-    let mut world = b.expand2(Vec2::new(margin, margin * 0.6));
+    // World area: local desktop, every placed device, and some room on each
+    // side to drop a new one (dropping only needs to be on the right side;
+    // the edge and stretch are snapped).
+    let room = b.width().min(b.height() * 2.0) * 0.35;
+    let mut world = b.expand(room);
     for (r, _, _) in &placed {
-        world = world.union(*r);
+        world = world.union(r.expand(room * 0.25));
     }
     let width = ui.available_width().max(320.0);
-    let height = (width * world.height() / world.width()).clamp(220.0, 420.0);
+    let height = (width * world.height() / world.width()).clamp(200.0, 360.0);
     let (canvas, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let scale = (canvas.width() / world.width()).min(canvas.height() / world.height());
     let offset = canvas.center() - world.center().to_vec2() * scale;
@@ -326,7 +327,7 @@ pub fn layout_editor(
             }
             for d in &unplaced {
                 let resp = ui
-                    .add(egui::Button::new(format!("⠿ {}", d.name)).sense(Sense::click_and_drag()));
+                    .add(egui::Button::new(format!("+ {}", d.name)).sense(Sense::click_and_drag()));
                 if resp.drag_started() {
                     // A new device enters at full edge height, 16:9.
                     start_drag = Some(LayoutDrag {

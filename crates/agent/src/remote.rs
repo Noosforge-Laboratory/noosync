@@ -2,8 +2,8 @@
 //!
 //! *Host side* (another device views or controls this screen): accepted
 //! only from a device holding `SCREEN`; control additionally needs `REMOTE`
-//! and the shared input injector (one remote controller at a time, KVM
-//! included). By default the local user is asked before every session, and
+//! and the input injector, shared with KVM neighbours (several devices may
+//! drive this one at once). Unless the device is marked as the user's own, the local user is asked before every session, and
 //! every session is visible in the app with a one-click disconnect.
 //!
 //! The host captures the latest frame, encodes it on a dedicated thread and
@@ -295,7 +295,7 @@ pub async fn serve_remote(
     };
     inner.remote.set_message(None);
 
-    // Control uses the shared injector (one remote controller at a time).
+    // Control uses the injector shared with KVM neighbours.
     let mut injector = None;
     if control {
         match crate::kvm::acquire_injector(&inner).await {
@@ -420,7 +420,7 @@ pub async fn serve_remote(
         };
         match body {
             Body::InputBatch(batch) => {
-                let Some(inj) = injector.as_ref().and_then(|g| g.as_ref()) else {
+                let Some(inj) = injector.as_deref() else {
                     continue;
                 };
                 // Backends use x/y when they can position absolutely and
@@ -503,7 +503,7 @@ pub async fn serve_remote(
             _ => {}
         }
     };
-    if let Some(inj) = injector.as_ref().and_then(|g| g.as_ref()) {
+    if let Some(inj) = injector.as_deref() {
         crate::kvm::release(inj, &mut tracker).await;
     }
     drop(injector);

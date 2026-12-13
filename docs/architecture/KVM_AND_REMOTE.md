@@ -24,11 +24,21 @@ released.
   - **Linux:** the XDG InputCapture portal plus libei for capture; the RemoteDesktop portal for injection and the clipboard.
   - **Windows:** low-level hooks for capture, `SendInput` for injection, and a clipboard listener.
 - **Controlling side.** When the pointer hits an edge that has a configured neighbour, capture activates. A virtual cursor then tracks the pointer in the neighbour's coordinates. Pushing past the edge you came from hands control back.
-- **Controlled side.** Only one controller at a time. A `PressedTracker` releases everything on leave, on disconnect, after 1.5 s without a keepalive, and when the permission is removed.
+- **Controlled side.** Several devices may drive this one at once: a neighbour on each side, plus a remote viewer with control. They share one OS injector (started on first use; a second device waits for the same OS dialog instead of opening another one). Each session has its own `PressedTracker`, which releases only that session's keys and buttons: on leave, on disconnect, after 1.5 s without a keepalive, and when the permission is removed. Before this, the first neighbour's background link held the injector for as long as it was up, so a second device, or a remote-control session from the same device, was refused as "busy". Test: `two_devices_can_drive_one_from_both_sides` (mock OS).
 - **Emergency release.** `Ctrl+Alt+Shift+Esc` on the controlling machine.
 - **Layout.** Each neighbour sits on an edge *zone*: `edge` plus `start..end` (fractions of the desktop's extent along it), so two devices can share one side. On Linux only the zone gets a pointer barrier; on Windows the hook only fires there. Entering maps the zone onto the whole facing edge of the other device, and returning maps back. The Workspace screen draws this computer's real monitors and each neighbour's (learned from its input link); devices are dragged from a tray onto any edge, snapping to corners and halves, and dropped on the tray to remove. CLI: `noosync kvm place <device> left --from 50 --to 100`.
 - **Pointer settings** for other devices: speed and scroll multipliers (0.1–10×) and reversed ("natural") scrolling. CLI: `noosync kvm pointer --speed 1.5 --scroll 2 --invert on`.
 - **Clipboard text** syncs both ways while an input link is up and both sides granted `CLIPBOARD`; granting it on a live link starts sync at once.
+
+## Workspace page
+
+The Workspace page shows one row per paired device:
+- its position around this screen;
+- whether this computer can drive it now (`ready`, `driving now`, or why not);
+- whether it may drive this one (the `INPUT` permission, toggled in place) and whether its link is up;
+- whether the clipboard syncs with it (the `CLIPBOARD` permission and a link that is up).
+
+Under the table it shows the last clipboard activity: what was sent or received (type and size, never the content), from or to which device, and how long ago. The clipboard travels on the mouse and keyboard links, so the page warns when clipboard sync is on but no link is up. The agent reports this as `clipboard_peers` and `clipboard_last` in `KvmInfo`.
 
 ## Links ("send this tab")
 `noosync link <device> <url>`, or "Send link…" on a device in the app. The receiver needs to have granted `TRANSFER`. Only `http(s)` URLs without whitespace or control characters, at most 4 KiB, are accepted. The receiver **only shows** the link (app banner with Open / Copy / Dismiss; `noosync links`). Nothing is opened automatically. The newest 50 are kept in memory, and sending and receiving are audited.

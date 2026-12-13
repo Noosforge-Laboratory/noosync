@@ -497,3 +497,86 @@ async fn clipboard_is_not_sent_without_permission() {
     assert!(a.os.clipboard.lock().unwrap().is_none());
     assert!(b.os.clipboard.lock().unwrap().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_devices_can_drive_one_from_both_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = start(&dir.path().join("a"), laptop()).await;
+    let c = start(&dir.path().join("c"), laptop()).await;
+    let b = start(&dir.path().join("b"), big_screen()).await;
+    pair(&a, &b).await;
+    pair(&c, &b).await;
+    b.grant(&a, &["TRANSFER", "INPUT", "CLIPBOARD"]).await;
+    b.grant(&c, &["TRANSFER", "INPUT", "CLIPBOARD"]).await;
+    a.grant(&b, &["TRANSFER", "CLIPBOARD"]).await;
+
+    // A has B on its right, C has B on its left: B sits between them.
+    a.kvm_configure(Some(true), Some((&b, Edge::Right))).await;
+    c.kvm_configure(Some(true), Some((&b, Edge::Left))).await;
+    let cap_a = armed(&a, Edge::Right).await;
+    let cap_c = armed(&c, Edge::Left).await;
+    for n in [&a, &c] {
+        n.wait_kvm("link ready", |k| {
+            k.neighbors.first().is_some_and(|n| n.ready)
+        })
+        .await;
+    }
+    // Both links are accepted at once (no "busy").
+    let k = b
+        .wait_kvm("both controllers", |k| k.controlled_by.len() == 2)
+        .await;
+    assert!(k.controlled_by.contains(&a.id()) && k.controlled_by.contains(&c.id()));
+    // B allows both the clipboard, and a link to each is up.
+    let k = b
+        .wait_kvm("clipboard peers", |k| k.clipboard_peers.len() == 2)
+        .await;
+    assert!(k.clipboard_peers.contains(&a.id()), "{k:?}");
+
+    let mut inj = MockOs::take(&b.os.inject).await;
+    // A drives B, then C does, through the same injector.
+    cap_a
+        .1
+        .send(CaptureEvent::Activated {
+            edge: Edge::Right,
+            x: 1920.0,
+            y: 540.0,
+        })
+        .await
+        .unwrap();
+    a.wait_kvm("A controlling", |k| k.state == "controlling")
+        .await;
+    cap_a
+        .1
+        .send(CaptureEvent::Input(key(0x04, true)))
+        .await
+        .unwrap();
+    assert_eq!(injected(&mut inj, 1).await, vec![key(0x04, true)]);
+
+    cap_c
+        .1
+        .send(CaptureEvent::Activated {
+            edge: Edge::Left,
+            x: 0.0,
+            y: 540.0,
+        })
+        .await
+        .unwrap();
+    c.wait_kvm("C controlling", |k| k.state == "controlling")
+        .await;
+    cap_c
+        .1
+        .send(CaptureEvent::Input(key(0x05, true)))
+        .await
+        .unwrap();
+    assert_eq!(injected(&mut inj, 1).await, vec![key(0x05, true)]);
+
+    // C stops sharing (its link closes): only C's key is released, A's
+    // session is untouched.
+    c.kvm_configure(Some(false), None).await;
+    assert_eq!(injected(&mut inj, 1).await, vec![key(0x05, false)]);
+    let k = b
+        .wait_kvm("C gone", |k| k.controlled_by == vec![a.id()])
+        .await;
+    assert_eq!(k.controlled_by, vec![a.id()]);
+    drop(cap_c);
+}

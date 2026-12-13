@@ -22,12 +22,13 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 }
 
 /// A coloured status dot with a label.
-pub fn status_dot(ui: &mut egui::Ui, color: Color32, label: &str) {
+pub fn status_dot(ui: &mut egui::Ui, color: Color32, label: &str) -> egui::Response {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
         ui.painter().circle_filled(rect.center(), 4.5, color);
         ui.label(RichText::new(label).color(ui.visuals().text_color()));
-    });
+    })
+    .response
 }
 
 pub fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {

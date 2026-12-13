@@ -205,140 +205,150 @@ impl eframe::App for NoosyncApp {
                     agent_offline(ui, s.connection_error.as_deref(), &self.backend);
                     return;
                 }
-                // Always visible while someone watches or controls this screen.
-                if let Some(r) = &s.remote {
-                    for h in &r.hosting {
-                        egui::Frame::new()
-                            .fill(theme::WARN.gamma_multiply(0.25))
-                            .inner_margin(egui::Margin::same(8))
-                            .corner_radius(6.0)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(if h.control {
-                                            format!("{} is controlling this screen", h.name)
-                                        } else {
-                                            format!("{} is viewing this screen", h.name)
-                                        })
-                                        .strong(),
-                                    );
-                                    if ui.button("Disconnect").clicked() {
-                                        self.backend
-                                            .send(Command::RemoteDisconnect(h.device_id.clone()));
-                                    }
-                                });
-                            });
-                        ui.add_space(8.0);
-                    }
-                }
-                // Who hears this computer, and whose sound plays here.
-                if let Some(a) = &s.audio {
-                    for p in &a.serving {
-                        components::card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "🔊 {} is hearing this computer's sound.",
-                                        p.name
-                                    ))
-                                    .strong(),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("Stop and block").clicked() {
-                                            self.backend.send(Command::SetCapability {
-                                                device_id: p.device_id.clone(),
-                                                capability: "AUDIO".into(),
-                                                on: false,
-                                            });
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                        ui.add_space(6.0);
-                    }
-                    for p in &a.listening {
-                        components::card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let st = if p.state == "playing" {
-                                    format!("playing ({:.0} ms buffered)", p.buffered_ms)
-                                } else {
-                                    p.state.clone()
-                                };
-                                ui.label(
-                                    RichText::new(format!("🔈 Sound from {}: {st}", p.name))
-                                        .strong(),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("Stop").clicked() {
-                                            self.backend.send(Command::AudioListen {
-                                                device_id: p.device_id.clone(),
-                                                on: false,
-                                            });
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                        ui.add_space(6.0);
-                    }
-                }
-                // Links other devices sent: shown, never opened on their own.
-                for l in s.links.iter().take(3) {
-                    components::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let what = if l.title.is_empty() { &l.url } else { &l.title };
-                            ui.label(RichText::new(format!("🔗 {} sent a link:", l.name)).strong());
-                            ui.label(what.as_str()).on_hover_text(&l.url);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Dismiss").clicked() {
-                                        self.backend
-                                            .send(Command::DismissLink { id: l.id.clone() });
-                                    }
-                                    if ui.button("Copy").clicked() {
-                                        ui.ctx().copy_text(l.url.clone());
-                                    }
-                                    if ui
-                                        .button("Open")
-                                        .on_hover_text(format!("Open {} in your browser", l.url))
-                                        .clicked()
-                                    {
-                                        ui.ctx().open_url(egui::OpenUrl::new_tab(&l.url));
-                                        self.backend
-                                            .send(Command::DismissLink { id: l.id.clone() });
-                                    }
-                                },
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
-                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.screen {
-                        Screen::Overview => {
-                            screens::overview(ui, &s, &self.backend, &mut self.ui_state)
+                    .show(ui, |ui| {
+                        // Always visible while someone watches or controls this screen.
+                        if let Some(r) = &s.remote {
+                            for h in &r.hosting {
+                                egui::Frame::new()
+                                    .fill(theme::WARN.gamma_multiply(0.25))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .corner_radius(6.0)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(if h.control {
+                                                    format!("{} is controlling this screen", h.name)
+                                                } else {
+                                                    format!("{} is viewing this screen", h.name)
+                                                })
+                                                .strong(),
+                                            );
+                                            if ui.button("Disconnect").clicked() {
+                                                self.backend.send(Command::RemoteDisconnect(
+                                                    h.device_id.clone(),
+                                                ));
+                                            }
+                                        });
+                                    });
+                                ui.add_space(8.0);
+                            }
                         }
-                        Screen::Devices => {
-                            screens::devices(ui, &s, &self.backend, &mut self.ui_state)
+                        // Who hears this computer, and whose sound plays here.
+                        if let Some(a) = &s.audio {
+                            for p in &a.serving {
+                                components::card(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} is hearing this computer's sound.",
+                                                p.name
+                                            ))
+                                            .strong(),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.button("Stop and block").clicked() {
+                                                    self.backend.send(Command::SetCapability {
+                                                        device_id: p.device_id.clone(),
+                                                        capability: "AUDIO".into(),
+                                                        on: false,
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                                ui.add_space(6.0);
+                            }
+                            for p in &a.listening {
+                                components::card(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let st = if p.state == "playing" {
+                                            format!("playing ({:.0} ms buffered)", p.buffered_ms)
+                                        } else {
+                                            p.state.clone()
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("Sound from {}: {st}", p.name))
+                                                .strong(),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.button("Stop").clicked() {
+                                                    self.backend.send(Command::AudioListen {
+                                                        device_id: p.device_id.clone(),
+                                                        on: false,
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                                ui.add_space(6.0);
+                            }
                         }
-                        Screen::Workspace => {
-                            screens::workspace(ui, &s, &self.backend, &mut self.ui_state)
+                        // Links other devices sent: shown, never opened on their own.
+                        for l in s.links.iter().take(3) {
+                            components::card(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let what = if l.title.is_empty() { &l.url } else { &l.title };
+                                    ui.label(
+                                        RichText::new(format!("{} sent a link:", l.name)).strong(),
+                                    );
+                                    ui.label(what.as_str()).on_hover_text(&l.url);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("Dismiss").clicked() {
+                                                self.backend.send(Command::DismissLink {
+                                                    id: l.id.clone(),
+                                                });
+                                            }
+                                            if ui.button("Copy").clicked() {
+                                                ui.ctx().copy_text(l.url.clone());
+                                            }
+                                            if ui
+                                                .button("Open")
+                                                .on_hover_text(format!(
+                                                    "Open {} in your browser",
+                                                    l.url
+                                                ))
+                                                .clicked()
+                                            {
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(&l.url));
+                                                self.backend.send(Command::DismissLink {
+                                                    id: l.id.clone(),
+                                                });
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
                         }
-                        Screen::Transfers => {
-                            screens::transfers(ui, &s, &self.backend, &mut self.ui_state)
-                        }
-                        Screen::Security => {
-                            screens::security(ui, &s, &self.backend, &mut self.ui_state)
-                        }
-                        Screen::Settings => {
-                            screens::settings(ui, &s, &self.backend, &mut self.ui_state)
+                        match self.screen {
+                            Screen::Overview => {
+                                screens::overview(ui, &s, &self.backend, &mut self.ui_state)
+                            }
+                            Screen::Devices => {
+                                screens::devices(ui, &s, &self.backend, &mut self.ui_state)
+                            }
+                            Screen::Workspace => {
+                                screens::workspace(ui, &s, &self.backend, &mut self.ui_state)
+                            }
+                            Screen::Transfers => {
+                                screens::transfers(ui, &s, &self.backend, &mut self.ui_state)
+                            }
+                            Screen::Security => {
+                                screens::security(ui, &s, &self.backend, &mut self.ui_state)
+                            }
+                            Screen::Settings => {
+                                screens::settings(ui, &s, &self.backend, &mut self.ui_state)
+                            }
                         }
                     });
             });

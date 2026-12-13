@@ -59,7 +59,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     conn.set_selection_owner(src, selection, x11rb::CURRENT_TIME)?;
     let p = conn.translate_coordinates(target, root, lx, ly)?.reply()?;
     let send = |t: u32, d: [u32; 5]| -> Result<(), Box<dyn std::error::Error>> {
-        conn.send_event(false, target, EventMask::NO_EVENT, ClientMessageEvent::new(32, target, t, d))?;
+        conn.send_event(
+            false,
+            target,
+            EventMask::NO_EVENT,
+            ClientMessageEvent::new(32, target, t, d),
+        )?;
         conn.flush()?;
         Ok(())
     };
@@ -83,7 +88,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::SelectionRequest(r) => {
                     let data = format!("{uri}\r\n");
-                    conn.change_property8(PropMode::REPLACE, r.requestor, r.property, r.target, data.as_bytes())?;
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        r.requestor,
+                        r.property,
+                        r.target,
+                        data.as_bytes(),
+                    )?;
                     let n = SelectionNotifyEvent {
                         response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
                         sequence: 0,
@@ -95,7 +106,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     conn.send_event(false, r.requestor, EventMask::NO_EVENT, n)?;
                     conn.flush()?;
-                    println!("sent {} bytes as {}", data.len(), if r.target == uri_list { "text/uri-list" } else { "?" });
+                    println!(
+                        "sent {} bytes as {}",
+                        data.len(),
+                        if r.target == uri_list {
+                            "text/uri-list"
+                        } else {
+                            "?"
+                        }
+                    );
                 }
                 Event::ClientMessage(e) if e.type_ == finished => {
                     let d = e.data.as_data32();

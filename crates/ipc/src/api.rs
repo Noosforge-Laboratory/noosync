@@ -313,6 +313,25 @@ pub struct KvmInfo {
     pub scroll_speed: f32,
     #[serde(default)]
     pub invert_scroll: bool,
+    /// Devices the clipboard is synced with right now (a link is up and
+    /// both sides allow it).
+    #[serde(default)]
+    pub clipboard_peers: Vec<String>,
+    /// Last clipboard sent or received, for the user (never the content).
+    #[serde(default)]
+    pub clipboard_last: Option<ClipboardActivity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipboardActivity {
+    /// `sent`, `received` or `refused`.
+    pub direction: String,
+    /// The other device (none when sent to every linked device).
+    pub device_id: Option<String>,
+    /// What it was, e.g. "text (12 bytes)", "image (40 KiB)", "2 file(s)".
+    pub what: String,
+    /// Unix seconds.
+    pub at: i64,
 }
 
 fn one() -> f32 {
@@ -539,6 +558,9 @@ pub enum ServerMessage {
     },
 }
 
+/// A reply on the wire, built and serialized once: its size is not worth
+/// boxing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiResult {

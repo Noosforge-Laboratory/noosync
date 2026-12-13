@@ -244,7 +244,7 @@ fn device_card_body(
                     }
                     let listening = ui_state.audio_listening.contains(&d.device_id);
                     if ui
-                        .button(if listening { "🔊 Stop its sound" } else { "🔈 Play its sound here" })
+                        .button(if listening { "Stop its sound" } else { "Play its sound here" })
                         .on_hover_text("Play this device's speaker output on this computer (it must allow \"Hear my sound\").")
                         .clicked()
                     {
@@ -411,7 +411,7 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
     section_title(
         ui,
         "Workspace",
-        "Use this computer's mouse and keyboard on the devices next to it.",
+        "Mouse, keyboard and clipboard shared between your devices.",
     );
     let Some(k) = &s.kvm else {
         empty_state(ui, "Loading…", "");
@@ -423,36 +423,6 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
             .find(|d| d.device_id == id)
             .map_or_else(|| id.chars().take(8).collect(), |d| d.name.clone())
     };
-    for c in &k.controlled_by {
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                status_dot(ui, theme::WARN, "");
-                ui.label(
-                    RichText::new(format!(
-                        "{} is using this computer's mouse and keyboard.",
-                        name_of(c)
-                    ))
-                    .strong(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button("Stop and block")
-                        .on_hover_text(
-                            "Turn off this device's permission to control this computer.",
-                        )
-                        .clicked()
-                    {
-                        backend.send(Command::SetCapability {
-                            device_id: c.clone(),
-                            capability: "INPUT".into(),
-                            on: false,
-                        });
-                    }
-                });
-            });
-        });
-        ui.add_space(6.0);
-    }
     if !k.supported {
         card(ui, |ui| {
             ui.label(RichText::new("Input sharing is not available here yet").strong());
@@ -466,8 +436,10 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
         });
         return;
     }
+
+    // ------------------------------------------------------------ status
     card(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut on = k.enabled;
             if ui
                 .checkbox(&mut on, RichText::new("Share mouse and keyboard").strong())
@@ -481,12 +453,11 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
                     pointer: None,
                 });
             }
+            ui.add_space(12.0);
             let mut clip = k.clipboard;
             if ui
-                .checkbox(&mut clip, "Sync clipboard text")
-                .on_hover_text(
-                    "Only with devices that have the clipboard permission on both sides.",
-                )
+                .checkbox(&mut clip, "Sync clipboard (text, pictures, files)")
+                .on_hover_text("With devices that have the clipboard permission.")
                 .changed()
             {
                 backend.send(Command::Kvm {
@@ -510,7 +481,11 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
                     k.controlling.as_deref().map(name_of).unwrap_or_default()
                 ),
             ),
-            "starting" => (theme::WARN, "Starting…".to_string()),
+            "starting" => (
+                theme::WARN,
+                "Starting… If the system asks to allow input capture, answer that dialog."
+                    .to_string(),
+            ),
             "error" => (theme::ERR, "Stopped because of a problem.".to_string()),
             _ if k.neighbors.is_empty() => (
                 egui::Color32::GRAY,
@@ -534,12 +509,80 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
     });
     ui.add_space(8.0);
 
+    // ------------------------------------------------------- connections
     let paired: Vec<&DeviceEntry> = s.devices.iter().filter(|d| d.trusted).collect();
+    card(ui, |ui| {
+        ui.label(RichText::new("Connections").strong());
+        ui.label(
+            RichText::new(
+                "Each device can drive this one and be driven by it at the same time, from any side.",
+            )
+            .weak(),
+        );
+        ui.add_space(6.0);
+        if paired.is_empty() {
+            ui.label(RichText::new("No paired devices yet: pair one under Devices.").weak());
+            return;
+        }
+        egui::Grid::new("ws-connections")
+            .num_columns(5)
+            .striped(true)
+            .spacing([18.0, 8.0])
+            .min_col_width(60.0)
+            .show(ui, |ui| {
+                for h in [
+                    "Device",
+                    "Position",
+                    "This drives it",
+                    "It drives this",
+                    "Clipboard",
+                ] {
+                    ui.label(RichText::new(h).weak().small());
+                }
+                ui.end_row();
+                for d in &paired {
+                    connection_row(ui, k, d, backend);
+                    ui.end_row();
+                }
+            });
+        ui.add_space(6.0);
+        match &k.clipboard_last {
+            Some(a) => {
+                let who = a.device_id.as_deref().map(name_of);
+                let line = match (a.direction.as_str(), who) {
+                    ("received", Some(w)) => format!("Received {} from {w}", a.what),
+                    ("refused", Some(w)) => {
+                        format!("Did not take {} from {w} (not allowed or too big)", a.what)
+                    }
+                    ("not_sent", _) => format!("Copied {}, but no device is linked", a.what),
+                    _ => format!("Sent {} to the linked devices", a.what),
+                };
+                ui.label(RichText::new(format!("Last clipboard: {line} · {}", ago(a.at))).weak());
+            }
+            None => {
+                ui.label(
+                    RichText::new("Last clipboard: nothing yet since the agent started.").weak(),
+                );
+            }
+        }
+        if k.clipboard && k.clipboard_peers.is_empty() {
+            ui.label(
+                RichText::new(
+                    "The clipboard is not syncing with any device now. It travels on the mouse and keyboard link: \
+                     turn on \"Share mouse and keyboard\" and place the device, on this computer or on the other one.",
+                )
+                .color(theme::WARN),
+            );
+        }
+    });
+    ui.add_space(8.0);
+
+    // ------------------------------------------------------------ layout
     card(ui, |ui| {
         ui.label(RichText::new("Layout").strong());
         ui.label(
             RichText::new(
-                "Drag devices onto any edge of this computer. A device can take part of an edge, so two can share one.",
+                "Drag devices onto any edge of this computer. A device can take part of an edge, so several fit on one side.",
             )
             .weak(),
         );
@@ -547,6 +590,8 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
         crate::layout_editor::layout_editor(ui, k, &paired, backend, &mut ui_state.layout_drag);
     });
     ui.add_space(8.0);
+
+    // ----------------------------------------------------------- pointer
     card(ui, |ui| {
         ui.label(RichText::new("Pointer on other devices").strong());
         let mut speed = k.pointer_speed;
@@ -599,12 +644,125 @@ pub fn workspace(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
     card(ui, |ui| {
         ui.label(RichText::new("How it works").strong());
         for line in [
-            "The other device must allow it: on that device, open Devices and tick \"Control mouse & keyboard\" for this computer.",
+            "To drive another device, place it on an edge here. To be driven, tick \"It drives this\" for that device (own devices have it already).",
+            "Several devices can drive this one at once, for example one on the left and one on the right.",
             "Your system may ask once for permission to capture or send input.",
             "Ctrl+Alt+Shift+Esc always brings the pointer back to this computer.",
-            "If the connection drops, every key and button held on the other device is released.",
+            "If a connection drops, every key and button it held here is released.",
         ] {
             ui.label(RichText::new(format!("• {line}")).weak());
+        }
+    });
+}
+
+/// One row of the connections table.
+fn connection_row(ui: &mut egui::Ui, k: &noosync_ipc::KvmInfo, d: &DeviceEntry, backend: &Backend) {
+    let online = d.connected || d.discovered;
+    // Device.
+    ui.horizontal(|ui| {
+        status_dot(
+            ui,
+            if online {
+                theme::OK
+            } else {
+                egui::Color32::GRAY
+            },
+            &d.name,
+        );
+        if !d.platform.is_empty() {
+            ui.label(RichText::new(&d.platform).weak().small());
+        }
+    });
+    // Where it sits around this screen.
+    let placed = k.neighbors.iter().find(|n| n.device_id == d.device_id);
+    match placed {
+        Some(n) => {
+            let edge = match n.edge.as_str() {
+                "left" => "Left",
+                "top" => "Top",
+                "bottom" => "Bottom",
+                _ => "Right",
+            };
+            if n.start <= 0.0 && n.end >= 1.0 {
+                ui.label(format!("{edge} edge"));
+            } else {
+                ui.label(format!(
+                    "{edge} {:.0}–{:.0}%",
+                    n.start * 100.0,
+                    n.end * 100.0
+                ));
+            }
+        }
+        None => {
+            ui.label(RichText::new("not placed").weak());
+        }
+    }
+    // This computer drives it.
+    match placed {
+        _ if k.controlling.as_deref() == Some(d.device_id.as_str()) => {
+            status_dot(ui, theme::ACCENT, "driving now");
+        }
+        Some(n) if n.ready => {
+            status_dot(ui, theme::OK, "ready");
+        }
+        Some(n) if !k.enabled => {
+            let _ = n;
+            status_dot(ui, egui::Color32::GRAY, "sharing off");
+        }
+        Some(n) => {
+            let why = n.problem.clone().unwrap_or_else(|| "connecting…".into());
+            status_dot(ui, theme::WARN, "not ready").on_hover_text(why);
+        }
+        None => {
+            ui.label(RichText::new("—").weak());
+        }
+    }
+    // It drives this computer.
+    ui.horizontal(|ui| {
+        let mut on = d.capabilities.iter().any(|c| c == "INPUT");
+        if ui
+            .checkbox(&mut on, "")
+            .on_hover_text("Allow this device to use this computer's mouse and keyboard.")
+            .changed()
+        {
+            backend.send(Command::SetCapability {
+                device_id: d.device_id.clone(),
+                capability: "INPUT".into(),
+                on,
+            });
+        }
+        if k.controlled_by.contains(&d.device_id) {
+            status_dot(ui, theme::ACCENT, "linked");
+        } else if on {
+            ui.label(RichText::new("allowed").weak());
+        } else {
+            ui.label(RichText::new("blocked").weak());
+        }
+    });
+    // Clipboard.
+    ui.horizontal(|ui| {
+        let mut on = d.capabilities.iter().any(|c| c == "CLIPBOARD");
+        if ui
+            .checkbox(&mut on, "")
+            .on_hover_text("Share the clipboard with this device.")
+            .changed()
+        {
+            backend.send(Command::SetCapability {
+                device_id: d.device_id.clone(),
+                capability: "CLIPBOARD".into(),
+                on,
+            });
+        }
+        if k.clipboard_peers.contains(&d.device_id) {
+            status_dot(ui, theme::OK, "syncing");
+        } else if !k.clipboard {
+            ui.label(RichText::new("off").weak());
+        } else if on {
+            ui.label(RichText::new("no link").weak()).on_hover_text(
+                "The clipboard travels on the mouse and keyboard link, which is not up.",
+            );
+        } else {
+            ui.label(RichText::new("blocked").weak());
         }
     });
 }

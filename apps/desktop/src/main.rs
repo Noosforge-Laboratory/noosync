@@ -33,11 +33,19 @@ fn main() -> eframe::Result {
             }
         },
     };
+    // Developer aid (with NOOSYNC_DESKTOP_CAPTURE): window size as `WxH`.
+    let size = std::env::var("NOOSYNC_DESKTOP_SIZE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
+        })
+        .unwrap_or([1040.0, 680.0]);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Noosync")
             .with_app_id("dev.noosync.Noosync")
-            .with_inner_size([1040.0, 680.0])
+            .with_inner_size(size)
             .with_min_inner_size([760.0, 480.0])
             .with_drag_and_drop(true),
         ..Default::default()

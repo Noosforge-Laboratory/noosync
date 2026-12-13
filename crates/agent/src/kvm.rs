@@ -7,8 +7,10 @@
 //! decides when the pointer comes back.
 //!
 //! *Controlled side*: a link is only accepted from a device holding the
-//! `INPUT` permission (off by default, separate from file transfer). One
-//! controller at a time. Everything still pressed is released on leave,
+//! `INPUT` permission (off by default, separate from file transfer). Several
+//! devices may drive this one at once (one on each side, plus a remote
+//! viewer): they share one OS injector, and each session tracks and releases
+//! its own pressed keys. Everything still pressed is released on leave,
 //! disconnect, keepalive timeout or permission removal, so keys cannot stick.
 //!
 //! Clipboard text flows both ways on the same links, only to and from
@@ -26,7 +28,7 @@ use noosync_input::backend::{
 use noosync_input::event::{PressedTracker, ReleaseChord};
 use noosync_input::layout::{Step, VirtualCursor, Zone};
 use noosync_input::{Desktop, InputEvent, Platform, Rect};
-use noosync_ipc::{Event, KvmInfo, KvmNeighborInfo, ScreenRect};
+use noosync_ipc::{ClipboardActivity, Event, KvmInfo, KvmNeighborInfo, ScreenRect};
 use noosync_network::{RecvStream, SendStream};
 use noosync_permissions::Capability;
 use noosync_protocol::pb::{self, envelope::Body};
@@ -56,9 +58,12 @@ pub(crate) struct KvmState {
     /// Monitors: this device's, and each neighbour's from its last link.
     local_displays: Mutex<Vec<Rect>>,
     peer_displays: Mutex<HashMap<DeviceId, Vec<Rect>>>,
-    injector: tokio::sync::Mutex<Option<Injector>>,
+    injector: tokio::sync::Mutex<Option<Arc<Injector>>>,
     controllers: Mutex<HashMap<DeviceId, watch::Sender<bool>>>,
     clip: ClipHub,
+    /// Open links per peer (both directions); the clipboard rides on them.
+    links_up: Mutex<HashMap<DeviceId, usize>>,
+    clip_last: Mutex<Option<ClipboardActivity>>,
 }
 
 pub(crate) struct Injector {
@@ -150,6 +155,8 @@ impl KvmState {
             peer_displays: Mutex::default(),
             injector: tokio::sync::Mutex::new(None),
             controllers: Mutex::default(),
+            links_up: Mutex::default(),
+            clip_last: Mutex::default(),
             clip: ClipHub {
                 cmd: Mutex::default(),
                 out,
@@ -279,7 +286,41 @@ impl Inner {
         };
         info.rtt_p50_ms = pct(0.5);
         info.rtt_p95_ms = pct(0.95);
+        let up: Vec<DeviceId> = self
+            .kvm
+            .links_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(p, _)| *p)
+            .collect();
+        info.clipboard_peers = up
+            .into_iter()
+            .filter(|p| clipboard_allowed(self, *p))
+            .map(|p| p.to_string())
+            .collect();
+        info.clipboard_peers.sort();
+        info.clipboard_last = self
+            .kvm
+            .clip_last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         info
+    }
+
+    /// Remember the last clipboard activity and tell the UI.
+    fn clipboard_activity(&self, direction: &str, peer: Option<DeviceId>, what: String) {
+        *self.kvm.clip_last.lock().unwrap_or_else(|e| e.into_inner()) = Some(ClipboardActivity {
+            direction: direction.into(),
+            device_id: peer.map(|p| p.to_string()),
+            what,
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0)),
+        });
+        self.kvm_changed();
     }
 
     fn kvm_changed(&self) {
@@ -494,7 +535,13 @@ fn ensure_clipboard(inner: &Arc<Inner>) {
                         .unwrap_or_else(|e| e.into_inner());
                     if applied != Some(fp.0) {
                         tracing::info!(what = fp.1.describe(), "local clipboard changed; sending");
-                        let _ = inner.kvm.clip.out.send(fp.1);
+                        let what = fp.1.describe();
+                        let sent = inner.kvm.clip.out.send(fp.1).is_ok();
+                        inner.clipboard_activity(
+                            if sent { "sent" } else { "not_sent" },
+                            None,
+                            what,
+                        );
                     }
                 }
                 ClipboardEvent::PermissionPending => {
@@ -550,9 +597,11 @@ fn apply_remote_clipboard(inner: &Inner, peer: DeviceId, item: ClipItem) {
     };
     if !fits || !clipboard_allowed(inner, peer) {
         tracing::info!(peer = %peer.short(), what = item.describe(), fits, "clipboard from peer not applied");
+        inner.clipboard_activity("refused", Some(peer), item.describe());
         return;
     }
     tracing::info!(peer = %peer.short(), what = item.describe(), "clipboard from peer applied");
+    inner.clipboard_activity("received", Some(peer), item.describe());
     *inner
         .kvm
         .clip
@@ -697,6 +746,7 @@ async fn run_link(
     mut out: mpsc::Receiver<pb::Envelope>,
     inbound: mpsc::Sender<Body>,
 ) {
+    let _up = LinkUp::new(inner.clone(), peer);
     let mut clip = inner.kvm.clip.out.subscribe();
     let writer = async {
         loop {
@@ -766,6 +816,47 @@ async fn run_link(
     }
 }
 
+/// Counts a link as up while alive, so the UI can show who the clipboard
+/// syncs with.
+struct LinkUp {
+    inner: Arc<Inner>,
+    peer: DeviceId,
+}
+
+impl LinkUp {
+    fn new(inner: Arc<Inner>, peer: DeviceId) -> Self {
+        *inner
+            .kvm
+            .links_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(peer)
+            .or_default() += 1;
+        inner.kvm_changed();
+        Self { inner, peer }
+    }
+}
+
+impl Drop for LinkUp {
+    fn drop(&mut self) {
+        {
+            let mut m = self
+                .inner
+                .kvm
+                .links_up
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = m.get_mut(&self.peer) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&self.peer);
+                }
+            }
+        }
+        self.inner.kvm_changed();
+    }
+}
+
 // =========================================================== controlled side
 
 /// Serve an `InputOpen` from a device that holds the `INPUT` permission.
@@ -776,17 +867,15 @@ pub async fn serve_input(
     recv: RecvStream,
     _open: pb::InputOpen,
 ) -> Result<(), AgentError> {
-    let mut guard = match acquire_injector(&inner).await {
-        Ok(g) => g,
+    let injector = match acquire_injector(&inner).await {
+        Ok(i) => i,
         Err((code, msg)) => {
             write_envelope(&mut send, &pb::Envelope::error(code, msg)).await?;
             let _ = send.finish();
             return Ok(());
         }
     };
-    let Some(injector) = guard.as_ref() else {
-        return Ok(());
-    };
+    let injector = &*injector;
     let desktop = inner.kvm.platform.displays().unwrap_or_default();
     write_envelope(
         &mut send,
@@ -882,10 +971,6 @@ pub async fn serve_input(
     release(injector, &mut tracker).await;
     drop(out_tx);
     link.abort();
-    if reason == "input injection stopped" {
-        *guard = None;
-    }
-    drop(guard);
     inner
         .kvm
         .controllers
@@ -903,32 +988,34 @@ pub async fn serve_input(
     Ok(())
 }
 
-pub(crate) type InjectorGuard<'a> = tokio::sync::MutexGuard<'a, Option<Injector>>;
-
-/// Take the (single) right to inject input on this device, starting the OS
-/// facility if needed. Shared by KVM and remote control, so only one
-/// remote device drives this machine at a time.
+/// The OS input injector, started on first use and shared by every device
+/// that drives this one (KVM neighbours on any side and remote viewers).
+/// Each session keeps its own pressed-key tracker and releases only its own
+/// keys, so sessions do not disturb each other.
 pub(crate) async fn acquire_injector(
     inner: &Arc<Inner>,
-) -> Result<InjectorGuard<'_>, (pb::ErrorCode, String)> {
-    let Ok(mut guard) = inner.kvm.injector.try_lock() else {
-        return Err((
-            pb::ErrorCode::InputBusy,
-            "another device is controlling this computer".into(),
-        ));
-    };
-    if guard.as_ref().is_none_or(|i| i.handle.cmd.is_closed()) {
-        *guard = None;
-        match start_injector(inner).await {
-            Ok(i) => *guard = Some(i),
-            Err(msg) => {
-                inner.kvm.update(|i| i.message = Some(msg.clone()));
-                inner.kvm_changed();
-                return Err((pb::ErrorCode::InputUnavailable, msg));
-            }
+) -> Result<Arc<Injector>, (pb::ErrorCode, String)> {
+    // Held only while starting (which may wait for the OS dialog), so a
+    // second device waits for that dialog instead of opening another one.
+    let mut slot = inner.kvm.injector.lock().await;
+    if let Some(i) = slot.as_ref()
+        && !i.handle.cmd.is_closed()
+    {
+        return Ok(i.clone());
+    }
+    *slot = None;
+    match start_injector(inner).await {
+        Ok(i) => {
+            let i = Arc::new(i);
+            *slot = Some(i.clone());
+            Ok(i)
+        }
+        Err(msg) => {
+            inner.kvm.update(|i| i.message = Some(msg.clone()));
+            inner.kvm_changed();
+            Err((pb::ErrorCode::InputUnavailable, msg))
         }
     }
-    Ok(guard)
 }
 
 impl Injector {
