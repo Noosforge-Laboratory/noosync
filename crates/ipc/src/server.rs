@@ -221,13 +221,9 @@ impl Listener {
 
     #[cfg(windows)]
     pub fn bind(paths: &Paths) -> Result<Self, IpcError> {
-        use tokio::net::windows::named_pipe::ServerOptions;
         paths.ensure()?;
         let pipe_name = paths.ipc_pipe_name();
-        let first = ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(&pipe_name)?;
+        let first = crate::win_pipe::create(&pipe_name, true)?;
         Ok(Self {
             path: pipe_name.clone(),
             pipe_name,
@@ -283,19 +279,12 @@ impl Listener {
             }
             #[cfg(windows)]
             {
-                use tokio::net::windows::named_pipe::ServerOptions;
                 let server = match self.next.take() {
                     Some(s) => s,
-                    None => ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(&self.pipe_name)?,
+                    None => crate::win_pipe::create(&self.pipe_name, false)?,
                 };
                 server.connect().await?;
-                self.next = Some(
-                    ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(&self.pipe_name)?,
-                );
+                self.next = Some(crate::win_pipe::create(&self.pipe_name, false)?);
                 tokio::spawn(async move {
                     if let Err(e) = serve_connection(server, h, t).await {
                         tracing::debug!("local client disconnected: {e}");

@@ -846,6 +846,19 @@ pub fn transfers(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut
         });
 }
 
+/// A transfer's location for display: copied files are named as such, other
+/// paths shown by their last part (the full path is in the tooltip).
+fn short_location(loc: &str) -> String {
+    let parts: Vec<&str> = loc.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let n = parts.len();
+    if n >= 2 && parts[n - 2] == "clipboard" || n >= 3 && parts[n - 3] == "clipboard" {
+        return "copied files (clipboard)".into();
+    }
+    parts
+        .last()
+        .map_or_else(|| loc.to_string(), |p| (*p).to_string())
+}
+
 fn transfer_row(ui: &mut egui::Ui, t: &TransferInfo, backend: &Backend, _ui_state: &mut UiState) {
     card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -855,7 +868,6 @@ fn transfer_row(ui: &mut egui::Ui, t: &TransferInfo, backend: &Backend, _ui_stat
                 "Received from"
             };
             ui.label(RichText::new(format!("{arrow} {}", t.peer_name)).strong());
-            ui.label(RichText::new(&t.location).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let live = !t.is_finished();
                 if live
@@ -879,6 +891,14 @@ fn transfer_row(ui: &mut egui::Ui, t: &TransferInfo, backend: &Backend, _ui_stat
                     transfer_status_color(&t.status),
                     human_status(&t.status),
                 );
+                // What remains, left of the status: the location, cut to fit.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(short_location(&t.location)).weak())
+                            .truncate(),
+                    )
+                    .on_hover_text(&t.location);
+                });
             });
         });
         let frac = if t.total_bytes == 0 {
@@ -1147,4 +1167,25 @@ pub fn settings(ui: &mut egui::Ui, s: &State, backend: &Backend, ui_state: &mut 
                 ui.end_row();
             });
     });
+}
+
+#[cfg(test)]
+mod short_location_tests {
+    #[test]
+    fn locations_are_shortened() {
+        use super::short_location as f;
+        assert_eq!(
+            f(r"C:\Users\u\AppData\Local\Noosync\noosync\data\clipboard\3ec21b"),
+            "copied files (clipboard)"
+        );
+        assert_eq!(
+            f("/home/u/.local/share/noosync/clipboard/ab12/x.png"),
+            "copied files (clipboard)"
+        );
+        assert_eq!(
+            f(r"C:\Users\u\Downloads\Noosync\du-lieu.bin"),
+            "du-lieu.bin"
+        );
+        assert_eq!(f("du-lieu.bin"), "du-lieu.bin");
+    }
 }

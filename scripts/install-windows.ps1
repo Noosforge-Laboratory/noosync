@@ -59,7 +59,10 @@ $s.TargetPath = Join-Path $Target "noosync-desktop.exe"
 $s.WorkingDirectory = $Target
 $s.Save()
 
-Start-Process wscript.exe -ArgumentList "`"$vbs`""
+# Started through Explorer so the agent runs at the user's normal level even
+# when this script runs elevated (as it does at logon). An elevated agent or
+# app would not accept files dragged from normal windows.
+Start-Process explorer.exe -ArgumentList "`"$vbs`""
 Start-Sleep -Seconds 4
 $ErrorActionPreference = "Continue"
 & $cli status

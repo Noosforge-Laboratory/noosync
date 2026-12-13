@@ -13,6 +13,8 @@ mod client;
 mod frame;
 mod server;
 mod token;
+#[cfg(windows)]
+mod win_pipe;
 
 pub use api::*;
 pub use client::Client;

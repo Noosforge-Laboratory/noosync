@@ -26,3 +26,12 @@ tempfile.workspace = true
 [dev-dependencies.tokio]
 workspace = true
 features = ["rt", "macros", "rt-multi-thread"]
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Threading",
+]
