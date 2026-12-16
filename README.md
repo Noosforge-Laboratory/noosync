@@ -1,5 +1,7 @@
 # Noosync
 
+**English** · [Tiếng Việt](README.vi.md)
+
 **One Workspace. Every Device.**
 
 Noosync is an open-source, Rust-native workspace for your own computers:
@@ -14,6 +16,10 @@ networking foundation.
 > See [platform compatibility](docs/platform/PLATFORM_COMPATIBILITY.md).
 
 ![Noosync desktop app](docs/assets/overview.png)
+
+| Devices | Transfers |
+|---|---|
+| ![Devices](docs/assets/devices-light.png) | ![Transfers](docs/assets/transfers.png) |
 
 ## What works today
 * **Discovery** of other Noosync devices on the LAN (mDNS) or by `host:port`.
