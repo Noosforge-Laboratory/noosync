@@ -75,9 +75,12 @@ jobs:
           CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++
           AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
           CXXSTDLIB_x86_64_pc_windows_gnu: ""
-        run: >
-          cargo build --release --locked --target x86_64-pc-windows-gnu
-          -p noosync-agent -p noosync-cli -p noosync-desktop
+        # The RUSTFLAGS variable replaces the link arguments in .cargo/config.toml,
+        # which this build needs for the static C++ runtime.
+        run: |
+          unset RUSTFLAGS
+          cargo build --release --locked --target x86_64-pc-windows-gnu \
+            -p noosync-agent -p noosync-cli -p noosync-desktop
       - uses: actions/upload-artifact@v4
         with:
           name: noosync-windows-x86_64
