@@ -26,4 +26,4 @@ rfd.workspace = true
 noosync-input.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = "0.13"
+x11rb = "0.14"
