@@ -2493,7 +2493,7 @@ dependencies = [
  "tracing",
  "windows",
  "windows-core",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zbus 5.19.1",
 ]
 
@@ -2560,7 +2560,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "yuv",
 ]
 
