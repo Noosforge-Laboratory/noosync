@@ -11,14 +11,14 @@
 
 <p><b>One workspace. Every device.</b></p>
 
-<p>A Rust-native workspace for your own computers: discovery, secure pairing<br>and encrypted file transfer on the local network.</p>
+<p>Move files, share one mouse, keyboard and clipboard, and see another screen,<br>directly between your own computers on the local network.</p>
 
 <p>
 <img src="https://img.shields.io/badge/Rust-1.89+-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+">
 <img src="https://img.shields.io/badge/QUIC-TLS_1.3-3423A6?style=flat-square" alt="QUIC TLS 1.3">
 <img src="https://img.shields.io/badge/egui-desktop_app-30302f?style=flat-square" alt="egui desktop app">
 <img src="https://img.shields.io/badge/SQLite-trust_store-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite trust store">
-<img src="https://img.shields.io/badge/Linux-tested-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux tested">
+<img src="https://img.shields.io/badge/Linux_and_Windows-tried-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux and Windows tried">
 <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-2EAD33?style=flat-square" alt="license MIT or Apache-2.0"></a>
 </p>
 
@@ -30,19 +30,19 @@
 
 ---
 
-> **Status:** v0.1, early development. Implemented and tested on Linux: device discovery, pairing, encrypted sessions, file and folder transfer with resume, a desktop app and a CLI. Windows and macOS builds are **untested**. See [platform compatibility](docs/platform/PLATFORM_COMPATIBILITY.md).
+> **Status:** v0.1, early development. Used on Linux (Ubuntu, GNOME Wayland) and tried with one real Windows 11 PC on the same Wi-Fi. macOS is **untested**. The [measured results](docs/performance/RESULTS.md) say what was tried and what was not.
 
 > **Author:** Nguyễn Huỳnh Đăng Nhựt ([@nhdnhut](https://github.com/nhdnhut))
 
 > **Why we built it**
 >
-> Moving files between your own computers should not need a cloud account or a USB stick. Noosync connects them directly, and never trusts anything on the network until two people compare a code.
+> Moving files between your own computers should not need a cloud account or a USB stick, and two computers on one desk should not need two keyboards. Noosync connects them directly, and never trusts anything on the network until two people compare a code.
 
-![Noosync desktop app](docs/assets/overview.png)
+![A paired device and its permissions in the Noosync desktop app](docs/assets/devices-light.png)
 
-| Devices | Transfers |
-|---|---|
-| ![Devices](docs/assets/devices-light.png) | ![Transfers](docs/assets/transfers.png) |
+![A finished file transfer](docs/assets/transfers.png)
+
+Screenshots are from the real app, with two test devices on one computer.
 
 ## Features
 
@@ -52,7 +52,10 @@
 | **Pairing** | A 6-digit code that both people compare. Nothing on the network is trusted automatically |
 | **Encryption** | End-to-end, with mutual authentication: QUIC and TLS 1.3, pinned device identities, post-quantum hybrid key exchange preferred |
 | **Transfer** | Files and folders with consent prompts, BLAKE3 integrity checks, resume after a lost connection or a restart, pause, cancel, a queue, a rate limit and receive limits. Nothing is overwritten |
-| **Permissions** | Pairing grants file transfer only. Every request is authorized, trust can be revoked at any time, and security events are audited |
+| **Mouse and keyboard** | Push the pointer over the edge of the screen to use the next computer. `Ctrl+Alt+Shift+Esc` takes control back |
+| **Clipboard** | Copied text follows you between computers that allow it |
+| **Remote desktop and sound** | Watch or control another screen, and hear its sound, after it gives permission |
+| **Permissions** | Pairing grants file transfer only. Mouse, clipboard, screen, control and sound each need their own permission. Every request is authorized, trust can be revoked at any time, and security events are audited |
 | **Desktop app and CLI** | Both use one background agent, so transfers continue when the window is closed |
 
 ## Architecture
@@ -71,7 +74,7 @@ flowchart LR
 | Desktop app | egui and eframe |
 | CLI | clap |
 | Agent | Rust and Tokio. The only part that uses the network |
-| Local IPC | Unix socket with a token; named pipe on Windows (untested) |
+| Local IPC | Unix socket with a token; named pipe on Windows |
 | Network | QUIC (quinn), mutual TLS 1.3 |
 | Storage | SQLite |
 
@@ -102,9 +105,9 @@ See [INSTALLATION.md](docs/INSTALLATION.md) for other systems and for starting t
 
 ## Limits
 
-- Tested on Linux only. See [platform compatibility](docs/platform/PLATFORM_COMPATIBILITY.md).
+- Tried on two computers only: one Ubuntu laptop and one Windows 11 PC. Linux with X11 has not been run, and macOS has not been built.
+- Speed over Ethernet, and waking from sleep during a transfer, have not been measured.
 - Made for local networks. Do not expose its port (UDP 47820) to the Internet.
-- Input sharing, clipboard sync and remote desktop are planned, not available.
 
 ## Documentation
 
