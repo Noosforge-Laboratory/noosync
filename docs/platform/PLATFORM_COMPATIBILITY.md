@@ -4,7 +4,8 @@
 🧪 covered by automated tests on Linux only · ⚠️ implemented, never built or
 run on that platform · ❌ not implemented · ↔ independent of the display server (same code and binary as the tested Linux column).
 
-Only Linux has been tested. Nothing on Windows or macOS has been executed.
+Linux has been tested on real hardware. On 13 December 2026 Windows 11 was tried with one PC; see
+[RESULTS.md](../performance/RESULTS.md). The Windows column below is older than that test. macOS has not been built.
 
 | Capability | Linux (Wayland, GNOME) | Linux (X11) | Windows 10/11 | macOS |
 |------------|-----------------------|-------------|---------------|-------|
